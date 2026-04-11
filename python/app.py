@@ -1,0 +1,287 @@
+import json
+import os
+from io import BytesIO
+from datetime import datetime, timezone
+from typing import Any
+
+from dotenv import load_dotenv
+from flask import Flask, Response, jsonify, request
+from flask_cors import CORS
+from flask_sqlalchemy import SQLAlchemy
+from google import genai
+from google.genai import types
+from PIL import Image, UnidentifiedImageError
+
+
+load_dotenv()
+
+PROMPT = (
+    "You are an OCR extraction agent. Read the receipt image and return only valid JSON. "
+    "Do not include markdown, code fences, or commentary. Use null when a value cannot be found. "
+    "The JSON shape must be: {"
+    '"supermarket_name": string|null, '
+    '"currency": string|null, '
+    '"items": [{"item": string, "price": string}], '
+    '"total": string|null, '
+    '"date": string|null'
+    "}. Extract the supermarket name, currency, items with prices, total, and date from this receipt image. "
+    "Return only JSON."
+)
+
+ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+DEFAULT_MODEL = "gemma-4-26b-a4b-it"
+JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "70"))
+
+app = Flask(__name__)
+CORS(app)
+application = app
+app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL", "sqlite:///receipt_tracker.db")
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+
+db = SQLAlchemy(app)
+
+
+class InvalidImageError(Exception):
+    pass
+
+
+class Receipt(db.Model):
+    __tablename__ = "receipts"
+
+    id = db.Column(db.Integer, primary_key=True)
+    filename = db.Column(db.String(255), nullable=False)
+    mime_type = db.Column(db.String(100), nullable=False)
+    image_blob = db.Column(db.LargeBinary, nullable=False)
+    extracted_json = db.Column(db.Text, nullable=False)
+    model_name = db.Column(db.String(120), nullable=False)
+    created_at = db.Column(
+        db.DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        parsed: Any
+        try:
+            parsed = json.loads(self.extracted_json)
+        except json.JSONDecodeError:
+            parsed = self.extracted_json
+
+        return {
+            "id": self.id,
+            "filename": self.filename,
+            "mime_type": self.mime_type,
+            "model": self.model_name,
+            "created_at": self.created_at.isoformat(),
+            "data": parsed,
+        }
+
+
+with app.app_context():
+    db.create_all()
+
+
+def get_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("Missing GEMINI_API_KEY in environment variables.")
+    return genai.Client(api_key=api_key)
+
+
+def parse_json_from_text(text: str) -> dict[str, Any]:
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("Model returned an empty response.")
+
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("Model response did not contain a valid JSON object.")
+
+    candidate = text[start : end + 1]
+    parsed = json.loads(candidate)
+    if not isinstance(parsed, dict):
+        raise ValueError("Extracted model JSON is not an object.")
+    return parsed
+
+
+def normalize_receipt_payload(data: dict[str, Any]) -> dict[str, Any]:
+    normalized: dict[str, Any] = {
+        "supermarket_name": data.get("supermarket_name"),
+        "currency": data.get("currency"),
+        "items": [],
+        "total": data.get("total"),
+        "date": data.get("date"),
+    }
+
+    items = data.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            normalized["items"].append(
+                {
+                    "item": item.get("item"),
+                    "price": item.get("price"),
+                }
+            )
+
+    return normalized
+
+
+def infer_receipt(image_bytes: bytes, mime_type: str) -> tuple[dict[str, Any], str]:
+    model_name = os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+    client = get_client()
+
+    response = client.models.generate_content(
+        model=model_name,
+        contents=[
+            types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+            PROMPT,
+        ],
+    )
+
+    raw_text = (response.text or "").strip()
+    parsed = parse_json_from_text(raw_text)
+    return normalize_receipt_payload(parsed), raw_text
+
+
+def normalize_filename_to_jpg(filename: str) -> str:
+    stem, _ = os.path.splitext(filename or "receipt")
+    return f"{stem or 'receipt'}.jpg"
+
+
+def compress_image_to_jpeg(image_bytes: bytes) -> bytes:
+    quality = max(30, min(JPEG_QUALITY, 95))
+    input_buffer = BytesIO(image_bytes)
+
+    try:
+        with Image.open(input_buffer) as img:
+            if img.mode in ("RGBA", "LA"):
+                background = Image.new("RGB", img.size, (255, 255, 255))
+                background.paste(img, mask=img.getchannel("A"))
+                working = background
+            else:
+                working = img.convert("RGB")
+
+            output_buffer = BytesIO()
+            working.save(output_buffer, format="JPEG", optimize=True, quality=quality)
+            return output_buffer.getvalue()
+    except UnidentifiedImageError as exc:
+        raise InvalidImageError("Uploaded file is not a valid image.") from exc
+
+
+@app.get("/")
+def root() -> tuple[Any, int]:
+    return jsonify({"message": "Receipt API is running."}), 200
+
+
+@app.get("/health")
+def health() -> tuple[Any, int]:
+    return jsonify({"status": "ok"}), 200
+
+
+@app.post("/api/receipts/extract")
+def extract_receipt() -> tuple[Any, int]:
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded. Use form-data field named 'file'."}), 400
+
+    uploaded_file = request.files["file"]
+    if not uploaded_file or not uploaded_file.filename:
+        return jsonify({"error": "Uploaded file is empty."}), 400
+
+    mime_type = (uploaded_file.mimetype or "").lower()
+    if mime_type not in ALLOWED_MIME_TYPES:
+        return jsonify({"error": "Unsupported file type. Use PNG, JPEG, or WEBP."}), 400
+
+    original_image_bytes = uploaded_file.read()
+    if not original_image_bytes:
+        return jsonify({"error": "File contents are empty."}), 400
+
+    if len(original_image_bytes) > MAX_UPLOAD_BYTES:
+        return jsonify({"error": "File too large. Max allowed size is 5 MB."}), 413
+
+    try:
+        compressed_image_bytes = compress_image_to_jpeg(original_image_bytes)
+        compressed_mime_type = "image/jpeg"
+
+        if len(compressed_image_bytes) > MAX_UPLOAD_BYTES:
+            return jsonify({"error": "Compressed image is too large. Try a smaller image."}), 413
+
+        extracted, raw_text = infer_receipt(
+            image_bytes=compressed_image_bytes,
+            mime_type=compressed_mime_type,
+        )
+
+        receipt = Receipt()
+        receipt.filename = normalize_filename_to_jpg(uploaded_file.filename)
+        receipt.mime_type = compressed_mime_type
+        receipt.image_blob = compressed_image_bytes
+        receipt.extracted_json = json.dumps(extracted, ensure_ascii=False)
+        receipt.model_name = os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+        db.session.add(receipt)
+        db.session.commit()
+
+        return (
+            jsonify(
+                {
+                    "success": True,
+                    "receipt_id": receipt.id,
+                    "model": os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
+                    "original_size_bytes": len(original_image_bytes),
+                    "compressed_size_bytes": len(compressed_image_bytes),
+                    "data": extracted,
+                    "raw": raw_text,
+                }
+            ),
+            200,
+        )
+    except InvalidImageError as exc:
+        db.session.rollback()
+        return jsonify({"error": str(exc)}), 400
+    except json.JSONDecodeError as exc:
+        db.session.rollback()
+        return jsonify({"error": "LLM did not return parseable JSON.", "detail": str(exc)}), 502
+    except Exception as exc:
+        db.session.rollback()
+        return jsonify({"error": "Receipt extraction failed.", "detail": str(exc)}), 500
+
+
+@app.get("/api/receipts")
+def list_receipts() -> tuple[Any, int]:
+    limit = request.args.get("limit", default=20, type=int) or 20
+    limit = max(1, min(limit, 100))
+
+    receipts = Receipt.query.order_by(Receipt.created_at.desc()).limit(limit).all()
+    return jsonify({"count": len(receipts), "receipts": [r.to_dict() for r in receipts]}), 200
+
+
+@app.get("/api/receipts/<int:receipt_id>")
+def get_receipt(receipt_id: int) -> tuple[Any, int]:
+    receipt = Receipt.query.get(receipt_id)
+    if not receipt:
+        return jsonify({"error": "Receipt not found."}), 404
+    return jsonify(receipt.to_dict()), 200
+
+
+@app.get("/api/receipts/<int:receipt_id>/image")
+def get_receipt_image(receipt_id: int) -> Response | tuple[Any, int]:
+    receipt = Receipt.query.get(receipt_id)
+    if not receipt:
+        return jsonify({"error": "Receipt not found."}), 404
+
+    response = Response(receipt.image_blob, mimetype=receipt.mime_type)
+    response.headers["Content-Disposition"] = f'inline; filename="{receipt.filename}"'
+    return response
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
