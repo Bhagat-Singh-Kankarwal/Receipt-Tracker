@@ -1,4 +1,5 @@
 import io
+import json
 
 import app as api_app
 
@@ -17,7 +18,8 @@ def setup_test_db() -> None:
 def test_extract_receipt_success_and_persists(monkeypatch):
     setup_test_db()
 
-    def fake_infer(_image_bytes: bytes, _mime_type: str):
+    def fake_infer(image_bytes: bytes, mime_type: str):
+        _ = image_bytes, mime_type
         parsed = {
             "supermarket_name": "REWE",
             "currency": "EUR",
@@ -48,7 +50,8 @@ def test_extract_receipt_success_and_persists(monkeypatch):
 def test_extract_receipt_returns_expected_shape(monkeypatch):
     setup_test_db()
 
-    def fake_infer(_image_bytes: bytes, _mime_type: str):
+    def fake_infer(image_bytes: bytes, mime_type: str):
+        _ = image_bytes, mime_type
         parsed = {
             "supermarket_name": "REWE",
             "currency": "EUR",
@@ -72,3 +75,131 @@ def test_extract_receipt_returns_expected_shape(monkeypatch):
     data = res.get_json()["data"]
     assert set(data.keys()) == {"supermarket_name", "currency", "items", "total", "date"}
     assert isinstance(data["items"], list)
+
+
+def test_list_receipts_supports_offset_pagination():
+    setup_test_db()
+
+    with api_app.app.app_context():
+        for index in range(3):
+            receipt = api_app.Receipt(
+                filename=f"receipt-{index}.jpg",
+                mime_type="image/jpeg",
+                image_blob=b"jpeg-bytes",
+                extracted_json=json.dumps(
+                    {
+                        "supermarket_name": "REWE",
+                        "currency": "EUR",
+                        "items": [],
+                        "total": "4,06",
+                        "date": "2026-04-02",
+                    }
+                ),
+                model_name="test-model",
+            )
+            api_app.db.session.add(receipt)
+        api_app.db.session.commit()
+
+    client = api_app.app.test_client()
+
+    first_page = client.get("/api/receipts?limit=2&offset=0")
+    assert first_page.status_code == 200
+    first_body = first_page.get_json()
+    assert first_body["count"] == 2
+    assert first_body["total"] == 3
+    assert first_body["offset"] == 0
+    assert first_body["limit"] == 2
+    assert first_body["has_more"] is True
+    assert first_body["next_offset"] == 2
+    assert len(first_body["receipts"]) == 2
+
+    second_page = client.get("/api/receipts?limit=2&offset=2")
+    assert second_page.status_code == 200
+    second_body = second_page.get_json()
+    assert second_body["count"] == 1
+    assert second_body["total"] == 3
+    assert second_body["offset"] == 2
+    assert second_body["limit"] == 2
+    assert second_body["has_more"] is False
+    assert second_body["next_offset"] is None
+    assert len(second_body["receipts"]) == 1
+
+
+def test_patch_receipt_updates_item_entries():
+    setup_test_db()
+
+    with api_app.app.app_context():
+        receipt = api_app.Receipt(
+            filename="receipt.jpg",
+            mime_type="image/jpeg",
+            image_blob=b"jpeg-bytes",
+            extracted_json=json.dumps(
+                {
+                    "supermarket_name": "REWE",
+                    "currency": "EUR",
+                    "items": [{"item": "OLD ITEM", "price": "0,95"}],
+                    "total": "4,06",
+                    "date": "2026-04-02",
+                }
+            ),
+            model_name="test-model",
+        )
+        api_app.db.session.add(receipt)
+        api_app.db.session.commit()
+        receipt_id = receipt.id
+
+    client = api_app.app.test_client()
+    res = client.patch(
+        f"/api/receipts/{receipt_id}",
+        json={
+            "items": [
+                {"item": "BIO WEIZENMEHL", "price": "0,95"},
+                {"item": "ZWIEBEL", "price": "0,88"},
+            ]
+        },
+    )
+
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["success"] is True
+    assert body["receipt"]["id"] == receipt_id
+    assert body["receipt"]["data"]["items"] == [
+        {"item": "BIO WEIZENMEHL", "price": "0,95"},
+        {"item": "ZWIEBEL", "price": "0,88"},
+    ]
+
+
+def test_patch_receipt_updates_supermarket_name():
+    setup_test_db()
+
+    with api_app.app.app_context():
+        receipt = api_app.Receipt(
+            filename="receipt.jpg",
+            mime_type="image/jpeg",
+            image_blob=b"jpeg-bytes",
+            extracted_json=json.dumps(
+                {
+                    "supermarket_name": "REWE",
+                    "currency": "EUR",
+                    "items": [{"item": "OLD ITEM", "price": "0,95"}],
+                    "total": "4,06",
+                    "date": "2026-04-02",
+                }
+            ),
+            model_name="test-model",
+        )
+        api_app.db.session.add(receipt)
+        api_app.db.session.commit()
+        receipt_id = receipt.id
+
+    client = api_app.app.test_client()
+    res = client.patch(
+        f"/api/receipts/{receipt_id}",
+        json={"supermarket_name": "Rewe City Markt"},
+    )
+
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["success"] is True
+    assert body["receipt"]["id"] == receipt_id
+    assert body["receipt"]["data"]["supermarket_name"] == "Rewe City Markt"

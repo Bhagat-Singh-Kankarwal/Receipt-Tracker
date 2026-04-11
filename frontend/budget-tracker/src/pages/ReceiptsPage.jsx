@@ -1,0 +1,370 @@
+import { useState } from 'react'
+import {
+    classNames,
+    formatDate,
+    formatMoney,
+    normalizeCurrency,
+    parseAmount,
+    receiptNarrative,
+} from '../utils/receiptHelpers'
+
+function ReceiptsPage({
+    receipts,
+    isLoadingReceipts,
+    isLoadingMoreReceipts,
+    hasMoreReceipts,
+    loadReceipts,
+    loadMoreReceipts,
+    selectedReceiptId,
+    setSelectedReceiptId,
+    apiBaseUrl,
+    onReceiptUpdated,
+}) {
+    const [editingReceiptId, setEditingReceiptId] = useState(null)
+    const [draftSupermarketName, setDraftSupermarketName] = useState('')
+    const [draftItems, setDraftItems] = useState([])
+    const [isSavingEdit, setIsSavingEdit] = useState(false)
+    const [editError, setEditError] = useState('')
+
+    function startEditing(receipt) {
+        const items = Array.isArray(receipt?.data?.items) ? receipt.data.items : []
+        const initialItems =
+            items.length > 0
+                ? items.map((item) => ({
+                    item: String(item?.item || ''),
+                    price: String(item?.price || ''),
+                }))
+                : [{ item: '', price: '' }]
+
+        setDraftSupermarketName(String(receipt?.data?.supermarket_name || ''))
+        setDraftItems(initialItems)
+        setEditError('')
+        setEditingReceiptId(receipt.id)
+    }
+
+    function cancelEditing() {
+        setEditingReceiptId(null)
+        setDraftSupermarketName('')
+        setDraftItems([])
+        setEditError('')
+    }
+
+    function updateDraftItem(index, key, value) {
+        setDraftItems((currentValue) =>
+            currentValue.map((entry, entryIndex) =>
+                entryIndex === index ? { ...entry, [key]: value } : entry,
+            ),
+        )
+    }
+
+    function addDraftItem() {
+        setDraftItems((currentValue) => [...currentValue, { item: '', price: '' }])
+    }
+
+    function removeDraftItem(index) {
+        setDraftItems((currentValue) => currentValue.filter((_, entryIndex) => entryIndex !== index))
+    }
+
+    async function saveReceiptEdits(receiptId) {
+        setEditError('')
+        setIsSavingEdit(true)
+
+        try {
+            const normalizedSupermarketName = String(draftSupermarketName || '').trim() || null
+
+            const normalizedItems = draftItems
+                .map((entry) => ({
+                    item: String(entry.item || '').trim(),
+                    price: String(entry.price || '').trim(),
+                }))
+                .filter((entry) => entry.item || entry.price)
+
+            const response = await fetch(`${apiBaseUrl}/api/receipts/${receiptId}`, {
+                method: 'PATCH',
+                headers: {
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                    supermarket_name: normalizedSupermarketName,
+                    items: normalizedItems,
+                }),
+            })
+
+            const payload = await response.json()
+            if (!response.ok) {
+                throw new Error(payload?.error || 'Unable to save receipt edits')
+            }
+
+            if (payload?.receipt) {
+                onReceiptUpdated(payload.receipt)
+            }
+
+            cancelEditing()
+        } catch (requestError) {
+            setEditError(requestError.message || 'Unable to save receipt edits')
+        } finally {
+            setIsSavingEdit(false)
+        }
+    }
+
+    return (
+        <section className="mt-6 space-y-5">
+            {receipts.length === 0 && !isLoadingReceipts ? (
+                <div className="animate-enter rounded-[1.5rem] border border-dashed border-line bg-paper/80 p-10 text-center text-muted shadow-card">
+                    No receipts found yet. Upload your first receipt from the Home page.
+                </div>
+            ) : null}
+
+            <div className="space-y-3">
+                {receipts.map((receipt, index) => {
+                    const isSelected = selectedReceiptId === receipt.id
+                    const isEditing = editingReceiptId === receipt.id
+                    const items = Array.isArray(receipt?.data?.items) ? receipt.data.items : []
+
+                    return (
+                        <article
+                            key={receipt.id}
+                            className={classNames(
+                                'animate-enter rounded-[1.4rem] border p-4 shadow-card transition duration-300 sm:p-5',
+                                isSelected
+                                    ? 'border-primary/60 bg-paper'
+                                    : 'border-line/80 bg-paper/90 hover:border-primary/40',
+                            )}
+                            style={{ animationDelay: `${Math.min(index * 70, 320)}ms` }}
+                        >
+                            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                                <div>
+                                    <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">
+                                        Receipt #{receipt.id}
+                                    </p>
+                                    <h3 className="mt-1 text-base font-semibold text-ink sm:text-lg">
+                                        {receipt.data?.supermarket_name || 'Unknown supermarket'}
+                                    </h3>
+                                    <p className="mt-1 text-sm text-muted">{receiptNarrative(receipt)}</p>
+                                </div>
+
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        if (isSelected) {
+                                            setSelectedReceiptId(null)
+                                            if (isEditing) {
+                                                cancelEditing()
+                                            }
+                                            return
+                                        }
+
+                                        setSelectedReceiptId(receipt.id)
+                                    }}
+                                    className={classNames(
+                                        'rounded-xl px-3 py-2 text-sm font-semibold tracking-wide transition duration-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-highlight/50',
+                                        isSelected
+                                            ? 'border border-primary-deep bg-primary-deep text-[#fff8ee] hover:brightness-105'
+                                            : 'border border-line bg-surface text-ink hover:border-primary/45 hover:bg-primary/10',
+                                    )}
+                                >
+                                    {isSelected ? 'Hide details' : 'View details'}
+                                </button>
+                            </div>
+
+                            {isSelected ? (
+                                <div className="mt-4 grid gap-4 lg:grid-cols-2">
+                                    <div className="overflow-hidden rounded-xl border border-line bg-surface">
+                                        <img
+                                            src={`${apiBaseUrl}/api/receipts/${receipt.id}/image`}
+                                            alt={receipt.filename}
+                                            className="h-full max-h-[24rem] w-full object-contain bg-paper"
+                                        />
+                                    </div>
+
+                                    <div className="rounded-xl border border-line bg-panel p-3.5">
+                                        <p className="text-sm text-muted">
+                                            Date:{' '}
+                                            <span className="font-semibold text-ink">
+                                                {formatDate(receipt.data?.date || receipt.created_at)}
+                                            </span>
+                                        </p>
+                                        <p className="mt-1 text-sm text-muted">
+                                            Total:{' '}
+                                            <span className="font-semibold text-ink">
+                                                {formatMoney(
+                                                    parseAmount(receipt.data?.total),
+                                                    normalizeCurrency(receipt.data?.currency),
+                                                )}
+                                            </span>
+                                        </p>
+
+                                        <div className="mt-3 space-y-2">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <p className="text-xs font-semibold uppercase tracking-[0.15em] text-muted">
+                                                    Receipt entries
+                                                </p>
+                                                {isEditing ? (
+                                                    <div className="flex gap-2">
+                                                        <button
+                                                            type="button"
+                                                            onClick={cancelEditing}
+                                                            className="rounded-lg border border-line bg-paper px-2.5 py-1.5 text-xs font-semibold text-ink transition hover:border-primary/45"
+                                                        >
+                                                            Cancel
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => saveReceiptEdits(receipt.id)}
+                                                            disabled={isSavingEdit}
+                                                            className="rounded-lg border border-primary/45 bg-primary px-2.5 py-1.5 text-xs font-semibold text-[#fff8ee] transition hover:bg-primary-deep disabled:cursor-wait disabled:opacity-70"
+                                                        >
+                                                            {isSavingEdit ? 'Saving...' : 'Save'}
+                                                        </button>
+                                                    </div>
+                                                ) : (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => startEditing(receipt)}
+                                                        className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-semibold text-ink transition hover:border-primary/45 hover:bg-primary/10"
+                                                    >
+                                                        Edit receipt
+                                                    </button>
+                                                )}
+                                            </div>
+
+                                            {isEditing ? (
+                                                <>
+                                                    <div className="rounded-lg border border-line/80 bg-paper px-3 py-2">
+                                                        <label className="text-xs font-semibold uppercase tracking-[0.15em] text-muted">
+                                                            Supermarket name
+                                                        </label>
+                                                        <input
+                                                            type="text"
+                                                            value={draftSupermarketName}
+                                                            onChange={(event) => setDraftSupermarketName(event.target.value)}
+                                                            placeholder="Supermarket"
+                                                            className="mt-1 w-full rounded-md border border-line bg-surface px-2.5 py-2 text-sm text-ink outline-none focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                                                        />
+                                                    </div>
+
+                                                    {draftItems.map((entry, entryIndex) => (
+                                                        <div
+                                                            key={`edit-${receipt.id}-${entryIndex}`}
+                                                            className="grid gap-2 rounded-lg border border-line/80 bg-paper px-3 py-2 sm:grid-cols-[1fr_10rem_auto]"
+                                                        >
+                                                            <input
+                                                                type="text"
+                                                                value={entry.item}
+                                                                onChange={(event) =>
+                                                                    updateDraftItem(entryIndex, 'item', event.target.value)
+                                                                }
+                                                                placeholder="Item name"
+                                                                className="rounded-md border border-line bg-surface px-2.5 py-2 text-sm text-ink outline-none focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                                                            />
+                                                            <input
+                                                                type="text"
+                                                                value={entry.price}
+                                                                onChange={(event) =>
+                                                                    updateDraftItem(entryIndex, 'price', event.target.value)
+                                                                }
+                                                                placeholder="Price"
+                                                                className="rounded-md border border-line bg-surface px-2.5 py-2 text-sm text-ink outline-none focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                                                            />
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => removeDraftItem(entryIndex)}
+                                                                className="rounded-md border border-line bg-surface px-2 py-2 text-xs font-semibold text-muted transition hover:border-rose-300 hover:text-rose-700"
+                                                            >
+                                                                Remove
+                                                            </button>
+                                                        </div>
+                                                    ))}
+
+                                                    <button
+                                                        type="button"
+                                                        onClick={addDraftItem}
+                                                        className="rounded-lg border border-dashed border-line bg-surface px-3 py-2 text-xs font-semibold text-ink transition hover:border-primary/45 hover:bg-primary/10"
+                                                    >
+                                                        + Add entry
+                                                    </button>
+
+                                                    {editError ? (
+                                                        <p className="text-xs font-semibold text-rose-700">{editError}</p>
+                                                    ) : null}
+                                                </>
+                                            ) : (
+                                                <>
+                                                    {items.length === 0 ? (
+                                                        <p className="text-sm text-muted">No item lines extracted.</p>
+                                                    ) : (
+                                                        items.map((item, itemIndex) => (
+                                                            <div
+                                                                key={`${item?.item || 'line'}-${itemIndex}`}
+                                                                className="flex items-center justify-between rounded-lg border border-line/80 bg-paper px-3 py-2"
+                                                            >
+                                                                <span className="text-sm text-ink">
+                                                                    {item?.item || 'Unnamed item'}
+                                                                </span>
+                                                                <span className="text-sm font-semibold text-ink">
+                                                                    {item?.price || '-'}
+                                                                </span>
+                                                            </div>
+                                                        ))
+                                                    )}
+                                                </>
+                                            )}
+                                        </div>
+                                    </div>
+                                </div>
+                            ) : null}
+                        </article>
+                    )
+                })}
+            </div>
+
+            {receipts.length > 0 ? (
+                <div className="animate-enter flex justify-center" style={{ animationDelay: '120ms' }}>
+                    {hasMoreReceipts ? (
+                        <button
+                            type="button"
+                            onClick={loadMoreReceipts}
+                            disabled={isLoadingMoreReceipts || isLoadingReceipts}
+                            className="rounded-xl border border-line bg-paper px-4 py-2 text-sm font-semibold text-ink transition hover:border-primary/45 hover:bg-primary/10 disabled:cursor-wait disabled:opacity-70"
+                        >
+                            {isLoadingMoreReceipts ? 'Loading more...' : 'Load more receipts'}
+                        </button>
+                    ) : (
+                        <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">All receipts loaded</p>
+                    )}
+                </div>
+            ) : null}
+
+            <button
+                type="button"
+                onClick={loadReceipts}
+                disabled={isLoadingReceipts || isLoadingMoreReceipts}
+                aria-label="Refresh receipt list"
+                title={isLoadingReceipts ? 'Refreshing list...' : 'Refresh list'}
+                className={classNames(
+                    'fixed bottom-6 right-6 z-40 inline-flex h-11 w-11 items-center justify-center rounded-xl border border-primary/50 bg-primary text-[#fff8ee] shadow-lift transition duration-300 hover:bg-primary-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-highlight/50',
+                    isLoadingReceipts || isLoadingMoreReceipts ? 'cursor-wait opacity-75' : '',
+                )}
+            >
+                <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className={classNames('h-5 w-5', isLoadingReceipts ? 'animate-spin' : '')}
+                    aria-hidden="true"
+                >
+                    <path d="M21 2v6h-6" />
+                    <path d="M3 12a9 9 0 0 1 15.5-6.36L21 8" />
+                    <path d="M3 22v-6h6" />
+                    <path d="M21 12a9 9 0 0 1-15.5 6.36L3 16" />
+                </svg>
+            </button>
+        </section>
+    )
+}
+
+export default ReceiptsPage

@@ -259,9 +259,30 @@ def extract_receipt() -> tuple[Any, int]:
 def list_receipts() -> tuple[Any, int]:
     limit = request.args.get("limit", default=20, type=int) or 20
     limit = max(1, min(limit, 100))
+    offset = request.args.get("offset", default=0, type=int) or 0
+    offset = max(0, offset)
 
-    receipts = Receipt.query.order_by(Receipt.created_at.desc()).limit(limit).all()
-    return jsonify({"count": len(receipts), "receipts": [r.to_dict() for r in receipts]}), 200
+    base_query = Receipt.query.order_by(Receipt.created_at.desc(), Receipt.id.desc())
+    total = base_query.count()
+    receipts = base_query.offset(offset).limit(limit).all()
+
+    next_offset = offset + len(receipts)
+    has_more = next_offset < total
+
+    return (
+        jsonify(
+            {
+                "count": len(receipts),
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": has_more,
+                "next_offset": next_offset if has_more else None,
+                "receipts": [r.to_dict() for r in receipts],
+            }
+        ),
+        200,
+    )
 
 
 @app.get("/api/receipts/<int:receipt_id>")
@@ -270,6 +291,78 @@ def get_receipt(receipt_id: int) -> tuple[Any, int]:
     if not receipt:
         return jsonify({"error": "Receipt not found."}), 404
     return jsonify(receipt.to_dict()), 200
+
+
+@app.patch("/api/receipts/<int:receipt_id>")
+def update_receipt(receipt_id: int) -> tuple[Any, int]:
+    receipt = Receipt.query.get(receipt_id)
+    if not receipt:
+        return jsonify({"error": "Receipt not found."}), 404
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object."}), 400
+
+    try:
+        current_data = json.loads(receipt.extracted_json)
+    except json.JSONDecodeError:
+        current_data = {}
+
+    if not isinstance(current_data, dict):
+        current_data = {}
+
+    merged_data = normalize_receipt_payload(current_data)
+    did_update = False
+
+    for field in ("supermarket_name", "currency", "total", "date"):
+        if field not in payload:
+            continue
+
+        value = payload[field]
+        if value is not None and not isinstance(value, str):
+            return jsonify({"error": f"Field '{field}' must be a string or null."}), 400
+
+        if isinstance(value, str):
+            value = value.strip() or None
+
+        merged_data[field] = value
+        did_update = True
+
+    if "items" in payload:
+        items = payload["items"]
+        if not isinstance(items, list):
+            return jsonify({"error": "Field 'items' must be an array."}), 400
+
+        normalized_items: list[dict[str, Any]] = []
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                return jsonify({"error": f"Item at index {index} must be an object."}), 400
+
+            item_name = item.get("item")
+            item_price = item.get("price")
+
+            if item_name is not None and not isinstance(item_name, str):
+                return jsonify({"error": f"items[{index}].item must be a string or null."}), 400
+            if item_price is not None and not isinstance(item_price, str):
+                return jsonify({"error": f"items[{index}].price must be a string or null."}), 400
+
+            if isinstance(item_name, str):
+                item_name = item_name.strip() or None
+            if isinstance(item_price, str):
+                item_price = item_price.strip() or None
+
+            normalized_items.append({"item": item_name, "price": item_price})
+
+        merged_data["items"] = normalized_items
+        did_update = True
+
+    if not did_update:
+        return jsonify({"error": "No updatable fields provided."}), 400
+
+    receipt.extracted_json = json.dumps(normalize_receipt_payload(merged_data), ensure_ascii=False)
+    db.session.commit()
+
+    return jsonify({"success": True, "receipt": receipt.to_dict()}), 200
 
 
 @app.get("/api/receipts/<int:receipt_id>/image")

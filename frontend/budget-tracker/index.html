@@ -2,9 +2,45 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>budget-tracker</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        theme: {
+          extend: {
+            colors: {
+              surface: "#F3EBDD",
+              panel: "#F6EBD8",
+              paper: "#FBF5EA",
+              ink: "#2E2218",
+              muted: "#6F5D4D",
+              line: "#D6C3AE",
+              primary: "#9B5E3D",
+              "primary-deep": "#7C432B",
+              accent: "#5F6E57",
+              "accent-soft": "#E1E7D7",
+              highlight: "#C1885F",
+            },
+            fontFamily: {
+              headline: ["Cormorant Garamond", "serif"],
+              body: ["Manrope", "sans-serif"],
+            },
+            boxShadow: {
+              card: "0 16px 38px rgba(107, 82, 60, 0.16)",
+              lift: "0 10px 22px rgba(123, 78, 47, 0.24)",
+            },
+          },
+        },
+      };
+    </script>
+    <title>Receipt Tracker</title>
   </head>
   <body>
     <div id="root"></div>
