@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Chart from 'chart.js/auto'
 import { formatMoney } from '../utils/receiptHelpers'
 
@@ -10,6 +10,13 @@ function DashboardPage({ dashboard }) {
 
     const monthlyChartInstanceRef = useRef(null)
     const storesChartInstanceRef = useRef(null)
+
+    const defaultMonthKey = useMemo(() => {
+        const now = new Date()
+        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+    }, [])
+
+    const [selectedMonthKey, setSelectedMonthKey] = useState(defaultMonthKey)
 
     const compactCurrencyFormatter = useMemo(() => {
         try {
@@ -26,6 +33,22 @@ function DashboardPage({ dashboard }) {
             })
         }
     }, [dashboard.currency])
+
+    const selectedMonth = useMemo(() => {
+        const fallbackDate = new Date(`${defaultMonthKey}-01T00:00:00`)
+        const parsed = /^\d{4}-\d{2}$/.test(selectedMonthKey)
+            ? new Date(`${selectedMonthKey}-01T00:00:00`)
+            : fallbackDate
+
+        const safeDate = Number.isNaN(parsed.getTime()) ? fallbackDate : parsed
+        const label = new Intl.DateTimeFormat('en-GB', {
+            month: 'long',
+            year: 'numeric',
+        }).format(safeDate)
+        const value = dashboard.monthlySpendByMonth?.[selectedMonthKey] || 0
+
+        return { label, value }
+    }, [dashboard.monthlySpendByMonth, defaultMonthKey, selectedMonthKey])
 
     useEffect(() => {
         if (monthlyChartInstanceRef.current) {
@@ -178,8 +201,22 @@ function DashboardPage({ dashboard }) {
                     </article>
 
                     <article className="rounded-xl border border-line/85 bg-paper p-3.5">
-                        <p className="text-xs uppercase tracking-[0.18em] text-muted">Receipts Logged</p>
-                        <p className="mt-1 text-xl font-bold text-ink">{dashboard.totalReceipts}</p>
+                        <div className="flex items-start justify-between gap-3">
+                            <p className="text-xs uppercase tracking-[0.18em] text-muted">Month Spend</p>
+                            <input
+                                type="month"
+                                value={selectedMonthKey}
+                                onChange={(event) => setSelectedMonthKey(event.target.value || defaultMonthKey)}
+                                className="rounded-md border border-line bg-surface px-2 py-1 text-xs font-semibold text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                                aria-label="Select month and year for spend"
+                            />
+                        </div>
+                        <p className="mt-1 text-xl font-bold text-ink">
+                            {formatMoney(selectedMonth.value, dashboard.currency)}
+                        </p>
+                        <p className="mt-0.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-muted">
+                            {selectedMonth.label}
+                        </p>
                     </article>
                 </div>
             </div>

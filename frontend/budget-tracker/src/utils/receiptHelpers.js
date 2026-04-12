@@ -61,13 +61,72 @@ export function formatMoney(amount, currency = "EUR") {
   }
 }
 
+function buildSafeDate(year, month, day) {
+  const parsed = new Date(year, month - 1, day);
+  if (
+    parsed.getFullYear() !== year ||
+    parsed.getMonth() !== month - 1 ||
+    parsed.getDate() !== day
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
+export function parseReceiptDate(value) {
+  if (!value) {
+    return null;
+  }
+
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value;
+  }
+
+  const text = String(value).trim();
+  if (!text) {
+    return null;
+  }
+
+  // Match day-first OCR formats like 02.04.2026, 02/04/2026, or 02-04-2026.
+  const dayFirstMatch = text.match(
+    /^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})(?:[ T].*)?$/,
+  );
+  if (dayFirstMatch) {
+    const day = Number.parseInt(dayFirstMatch[1], 10);
+    const month = Number.parseInt(dayFirstMatch[2], 10);
+    const yearRaw = Number.parseInt(dayFirstMatch[3], 10);
+    const year = yearRaw < 100 ? 2000 + yearRaw : yearRaw;
+
+    const parsed = buildSafeDate(year, month, day);
+    if (parsed) {
+      return parsed;
+    }
+  }
+
+  // Match year-first date-only formats and keep them timezone-safe.
+  const yearFirstMatch = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T].*)?$/);
+  if (yearFirstMatch) {
+    const year = Number.parseInt(yearFirstMatch[1], 10);
+    const month = Number.parseInt(yearFirstMatch[2], 10);
+    const day = Number.parseInt(yearFirstMatch[3], 10);
+
+    const parsed = buildSafeDate(year, month, day);
+    if (parsed) {
+      return parsed;
+    }
+  }
+
+  const fallback = new Date(text);
+  return Number.isNaN(fallback.getTime()) ? null : fallback;
+}
+
 export function formatDate(value) {
   if (!value) {
     return "Unknown date";
   }
 
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) {
+  const parsed = parseReceiptDate(value);
+  if (!parsed) {
     return String(value);
   }
 

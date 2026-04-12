@@ -32,9 +32,19 @@ ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 DEFAULT_MODEL = "gemma-4-26b-a4b-it"
 JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "70"))
+APP_PASSWORD = (os.getenv("PASSWORD") or "").strip()
+ALLOWED_ORIGIN = (os.getenv("ALLOWED_ORIGIN") or "").strip()
 
 app = Flask(__name__)
-CORS(app)
+if ALLOWED_ORIGIN:
+    CORS(
+        app,
+        resources={r"/*": {"origins": [ALLOWED_ORIGIN]}},
+        methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-App-Password"],
+    )
+else:
+    CORS(app)
 application = app
 app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL", "sqlite:///receipt_tracker.db")
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
@@ -187,6 +197,47 @@ def root() -> tuple[Any, int]:
 @app.get("/health")
 def health() -> tuple[Any, int]:
     return jsonify({"status": "ok"}), 200
+
+
+@app.before_request
+def protect_api_routes() -> Response | tuple[Any, int] | None:
+    if not APP_PASSWORD:
+        return None
+
+    if request.method == "OPTIONS":
+        return None
+
+    path = request.path or ""
+    if not path.startswith("/api/"):
+        return None
+
+    if path == "/api/auth/validate":
+        return None
+
+    provided_password = request.headers.get("X-App-Password", "")
+    if provided_password != APP_PASSWORD:
+        return jsonify({"error": "Unauthorized."}), 401
+
+    return None
+
+
+@app.post("/api/auth/validate")
+def validate_password() -> tuple[Any, int]:
+    if not APP_PASSWORD:
+        return jsonify({"success": True, "password_required": False}), 200
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object.", "success": False}), 400
+
+    provided_password = payload.get("password")
+    if not isinstance(provided_password, str):
+        return jsonify({"error": "Password is required.", "success": False}), 400
+
+    if provided_password != APP_PASSWORD:
+        return jsonify({"error": "Invalid password.", "success": False}), 401
+
+    return jsonify({"success": True, "password_required": True}), 200
 
 
 @app.post("/api/receipts/extract")
@@ -365,6 +416,18 @@ def update_receipt(receipt_id: int) -> tuple[Any, int]:
     return jsonify({"success": True, "receipt": receipt.to_dict()}), 200
 
 
+@app.delete("/api/receipts/<int:receipt_id>")
+def delete_receipt(receipt_id: int) -> tuple[Any, int]:
+    receipt = Receipt.query.get(receipt_id)
+    if not receipt:
+        return jsonify({"error": "Receipt not found."}), 404
+
+    db.session.delete(receipt)
+    db.session.commit()
+
+    return jsonify({"success": True, "deleted_id": receipt_id}), 200
+
+
 @app.get("/api/receipts/<int:receipt_id>/image")
 def get_receipt_image(receipt_id: int) -> Response | tuple[Any, int]:
     receipt = Receipt.query.get(receipt_id)
@@ -377,4 +440,4 @@ def get_receipt_image(receipt_id: int) -> Response | tuple[Any, int]:
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(debug=True)

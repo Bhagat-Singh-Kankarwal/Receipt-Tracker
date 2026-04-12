@@ -5,6 +5,7 @@ import app as api_app
 
 
 def setup_test_db() -> None:
+    api_app.APP_PASSWORD = ""
     api_app.app.config.update(
         TESTING=True,
         SQLALCHEMY_DATABASE_URI="sqlite:///:memory:",
@@ -203,3 +204,67 @@ def test_patch_receipt_updates_supermarket_name():
     assert body["success"] is True
     assert body["receipt"]["id"] == receipt_id
     assert body["receipt"]["data"]["supermarket_name"] == "Rewe City Markt"
+
+
+def test_delete_receipt_removes_record():
+    setup_test_db()
+
+    with api_app.app.app_context():
+        receipt = api_app.Receipt(
+            filename="receipt.jpg",
+            mime_type="image/jpeg",
+            image_blob=b"jpeg-bytes",
+            extracted_json=json.dumps(
+                {
+                    "supermarket_name": "REWE",
+                    "currency": "EUR",
+                    "items": [{"item": "OLD ITEM", "price": "0,95"}],
+                    "total": "4,06",
+                    "date": "2026-04-02",
+                }
+            ),
+            model_name="test-model",
+        )
+        api_app.db.session.add(receipt)
+        api_app.db.session.commit()
+        receipt_id = receipt.id
+
+    client = api_app.app.test_client()
+    delete_res = client.delete(f"/api/receipts/{receipt_id}")
+
+    assert delete_res.status_code == 200
+    delete_body = delete_res.get_json()
+    assert delete_body["success"] is True
+    assert delete_body["deleted_id"] == receipt_id
+
+    get_res = client.get(f"/api/receipts/{receipt_id}")
+    assert get_res.status_code == 404
+
+
+def test_auth_validate_and_api_protection():
+    setup_test_db()
+
+    original_password = api_app.APP_PASSWORD
+    api_app.APP_PASSWORD = "secret-pass"
+
+    try:
+        client = api_app.app.test_client()
+
+        invalid_res = client.post("/api/auth/validate", json={"password": "wrong-pass"})
+        assert invalid_res.status_code == 401
+        assert invalid_res.get_json()["success"] is False
+
+        valid_res = client.post("/api/auth/validate", json={"password": "secret-pass"})
+        assert valid_res.status_code == 200
+        assert valid_res.get_json()["success"] is True
+
+        protected_without_header = client.get("/api/receipts")
+        assert protected_without_header.status_code == 401
+
+        protected_with_header = client.get(
+            "/api/receipts",
+            headers={"X-App-Password": "secret-pass"},
+        )
+        assert protected_with_header.status_code == 200
+    finally:
+        api_app.APP_PASSWORD = original_password

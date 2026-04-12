@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
     classNames,
     formatDate,
@@ -7,6 +7,99 @@ import {
     parseAmount,
     receiptNarrative,
 } from '../utils/receiptHelpers'
+
+function AuthenticatedReceiptImage({ receipt, apiBaseUrl, apiPassword }) {
+    const [imageUrl, setImageUrl] = useState('')
+    const [isLoadingImage, setIsLoadingImage] = useState(true)
+    const [imageError, setImageError] = useState('')
+    const objectUrlRef = useRef('')
+
+    useEffect(() => {
+        let isActive = true
+        const abortController = new AbortController()
+
+        async function loadImage() {
+            setIsLoadingImage(true)
+            setImageError('')
+
+            if (objectUrlRef.current) {
+                URL.revokeObjectURL(objectUrlRef.current)
+                objectUrlRef.current = ''
+            }
+            setImageUrl('')
+
+            try {
+                const response = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}/image`, {
+                    headers: {
+                        ...(apiPassword ? { 'X-App-Password': apiPassword } : {}),
+                    },
+                    signal: abortController.signal,
+                })
+
+                if (!response.ok) {
+                    const message = response.status === 401
+                        ? 'Unauthorized image request. Please unlock again.'
+                        : 'Unable to load receipt image.'
+                    throw new Error(message)
+                }
+
+                const imageBlob = await response.blob()
+                if (!isActive) {
+                    return
+                }
+
+                const nextObjectUrl = URL.createObjectURL(imageBlob)
+                objectUrlRef.current = nextObjectUrl
+                setImageUrl(nextObjectUrl)
+            } catch (requestError) {
+                if (!isActive || abortController.signal.aborted) {
+                    return
+                }
+
+                setImageError(requestError.message || 'Unable to load receipt image.')
+            } finally {
+                if (isActive) {
+                    setIsLoadingImage(false)
+                }
+            }
+        }
+
+        void loadImage()
+
+        return () => {
+            isActive = false
+            abortController.abort()
+            if (objectUrlRef.current) {
+                URL.revokeObjectURL(objectUrlRef.current)
+                objectUrlRef.current = ''
+            }
+        }
+    }, [apiBaseUrl, apiPassword, receipt.id])
+
+    if (isLoadingImage) {
+        return (
+            <div className="flex h-[24rem] items-center justify-center bg-paper text-sm font-semibold text-muted">
+                Loading image...
+            </div>
+        )
+    }
+
+    if (imageError) {
+        return (
+            <div className="flex h-[24rem] items-center justify-center bg-paper px-4 text-center text-sm font-semibold text-rose-700">
+                {imageError}
+            </div>
+        )
+    }
+
+    return (
+        <img
+            src={imageUrl}
+            alt={receipt.filename}
+            className="h-full max-h-[24rem] w-full object-contain bg-paper"
+        />
+    )
+}
 
 function ReceiptsPage({
     receipts,
@@ -18,13 +111,18 @@ function ReceiptsPage({
     selectedReceiptId,
     setSelectedReceiptId,
     apiBaseUrl,
+    apiPassword,
     onReceiptUpdated,
+    onReceiptDeleted,
 }) {
     const [editingReceiptId, setEditingReceiptId] = useState(null)
     const [draftSupermarketName, setDraftSupermarketName] = useState('')
     const [draftItems, setDraftItems] = useState([])
     const [isSavingEdit, setIsSavingEdit] = useState(false)
     const [editError, setEditError] = useState('')
+    const [deletingReceiptId, setDeletingReceiptId] = useState(null)
+    const [deleteError, setDeleteError] = useState('')
+    const [deleteErrorReceiptId, setDeleteErrorReceiptId] = useState(null)
 
     function startEditing(receipt) {
         const items = Array.isArray(receipt?.data?.items) ? receipt.data.items : []
@@ -83,6 +181,7 @@ function ReceiptsPage({
                 method: 'PATCH',
                 headers: {
                     'Content-Type': 'application/json',
+                    ...(apiPassword ? { 'X-App-Password': apiPassword } : {}),
                 },
                 body: JSON.stringify({
                     supermarket_name: normalizedSupermarketName,
@@ -107,6 +206,45 @@ function ReceiptsPage({
         }
     }
 
+    async function handleDeleteReceipt(receipt) {
+        const shouldDelete = window.confirm(
+            `Delete receipt #${receipt.id}? This cannot be undone.`,
+        )
+
+        if (!shouldDelete) {
+            return
+        }
+
+        setDeleteError('')
+        setDeleteErrorReceiptId(null)
+        setDeletingReceiptId(receipt.id)
+
+        try {
+            const response = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}`, {
+                method: 'DELETE',
+                headers: {
+                    ...(apiPassword ? { 'X-App-Password': apiPassword } : {}),
+                },
+            })
+
+            const payload = await response.json()
+            if (!response.ok) {
+                throw new Error(payload?.error || 'Unable to delete receipt')
+            }
+
+            if (editingReceiptId === receipt.id) {
+                cancelEditing()
+            }
+
+            onReceiptDeleted(receipt.id)
+        } catch (requestError) {
+            setDeleteError(requestError.message || 'Unable to delete receipt')
+            setDeleteErrorReceiptId(receipt.id)
+        } finally {
+            setDeletingReceiptId(null)
+        }
+    }
+
     return (
         <section className="mt-6 space-y-5">
             {receipts.length === 0 && !isLoadingReceipts ? (
@@ -125,13 +263,40 @@ function ReceiptsPage({
                         <article
                             key={receipt.id}
                             className={classNames(
-                                'animate-enter rounded-[1.4rem] border p-4 shadow-card transition duration-300 sm:p-5',
+                                'animate-enter relative rounded-[1.4rem] border p-4 shadow-card transition duration-300 sm:p-5',
                                 isSelected
                                     ? 'border-primary/60 bg-paper'
                                     : 'border-line/80 bg-paper/90 hover:border-primary/40',
                             )}
                             style={{ animationDelay: `${Math.min(index * 70, 320)}ms` }}
                         >
+                            <button
+                                type="button"
+                                aria-label={`Delete receipt ${receipt.id}`}
+                                title="Delete receipt"
+                                onClick={() => handleDeleteReceipt(receipt)}
+                                disabled={deletingReceiptId === receipt.id}
+                                className={classNames(
+                                    'absolute right-3 top-3 inline-flex h-7 w-7 items-center justify-center rounded-full border border-line bg-paper text-muted transition hover:border-rose-300 hover:text-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-300/60',
+                                    deletingReceiptId === receipt.id ? 'cursor-wait opacity-70' : '',
+                                )}
+                            >
+                                <svg
+                                    xmlns="http://www.w3.org/2000/svg"
+                                    viewBox="0 0 24 24"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="2"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    className="h-3.5 w-3.5"
+                                    aria-hidden="true"
+                                >
+                                    <path d="M18 6 6 18" />
+                                    <path d="m6 6 12 12" />
+                                </svg>
+                            </button>
+
                             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                                 <div>
                                     <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">
@@ -167,13 +332,17 @@ function ReceiptsPage({
                                 </button>
                             </div>
 
+                            {deleteErrorReceiptId === receipt.id ? (
+                                <p className="mt-2 text-xs font-semibold text-rose-700">{deleteError}</p>
+                            ) : null}
+
                             {isSelected ? (
                                 <div className="mt-4 grid gap-4 lg:grid-cols-2">
                                     <div className="overflow-hidden rounded-xl border border-line bg-surface">
-                                        <img
-                                            src={`${apiBaseUrl}/api/receipts/${receipt.id}/image`}
-                                            alt={receipt.filename}
-                                            className="h-full max-h-[24rem] w-full object-contain bg-paper"
+                                        <AuthenticatedReceiptImage
+                                            receipt={receipt}
+                                            apiBaseUrl={apiBaseUrl}
+                                            apiPassword={apiPassword}
                                         />
                                     </div>
 
