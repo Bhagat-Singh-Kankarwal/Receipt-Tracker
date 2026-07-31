@@ -8,7 +8,7 @@ import {
     receiptNarrative,
 } from '../utils/receiptHelpers'
 
-function AuthenticatedReceiptImage({ receipt, apiBaseUrl, apiPassword }) {
+function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
     const [imageUrl, setImageUrl] = useState('')
     const [isLoadingImage, setIsLoadingImage] = useState(true)
     const [imageError, setImageError] = useState('')
@@ -30,15 +30,13 @@ function AuthenticatedReceiptImage({ receipt, apiBaseUrl, apiPassword }) {
 
             try {
                 const response = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}/image`, {
-                    headers: {
-                        ...(apiPassword ? { 'X-App-Password': apiPassword } : {}),
-                    },
+                    credentials: 'include',
                     signal: abortController.signal,
                 })
 
                 if (!response.ok) {
                     const message = response.status === 401
-                        ? 'Unauthorized image request. Please unlock again.'
+                        ? 'Unauthorized image request. Please log in again.'
                         : 'Unable to load receipt image.'
                     throw new Error(message)
                 }
@@ -74,7 +72,7 @@ function AuthenticatedReceiptImage({ receipt, apiBaseUrl, apiPassword }) {
                 objectUrlRef.current = ''
             }
         }
-    }, [apiBaseUrl, apiPassword, receipt.id])
+    }, [apiBaseUrl, receipt.id])
 
     if (isLoadingImage) {
         return (
@@ -111,9 +109,10 @@ function ReceiptsPage({
     selectedReceiptId,
     setSelectedReceiptId,
     apiBaseUrl,
-    apiPassword,
     onReceiptUpdated,
     onReceiptDeleted,
+    sortBy,
+    setSortBy,
 }) {
     const [editingReceiptId, setEditingReceiptId] = useState(null)
     const [draftSupermarketName, setDraftSupermarketName] = useState('')
@@ -181,8 +180,8 @@ function ReceiptsPage({
                 method: 'PATCH',
                 headers: {
                     'Content-Type': 'application/json',
-                    ...(apiPassword ? { 'X-App-Password': apiPassword } : {}),
                 },
+                credentials: 'include',
                 body: JSON.stringify({
                     supermarket_name: normalizedSupermarketName,
                     items: normalizedItems,
@@ -222,9 +221,7 @@ function ReceiptsPage({
         try {
             const response = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}`, {
                 method: 'DELETE',
-                headers: {
-                    ...(apiPassword ? { 'X-App-Password': apiPassword } : {}),
-                },
+                credentials: 'include',
             })
 
             const payload = await response.json()
@@ -247,12 +244,42 @@ function ReceiptsPage({
 
     return (
         <section className="mt-6 space-y-5">
+            {/* Header & Controls bar */}
+            <article className="animate-enter rounded-[1.6rem] border border-line/90 bg-panel p-4 shadow-card sm:p-5">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">Receipt Ledger</p>
+                        <h2 className="mt-0.5 font-headline text-2xl leading-tight text-ink sm:text-3xl">
+                            All Receipts ({receipts.length})
+                        </h2>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                        <label htmlFor="sort-select" className="text-xs font-semibold uppercase tracking-wider text-muted">
+                            Order by:
+                        </label>
+                        <select
+                            id="sort-select"
+                            value={sortBy}
+                            onChange={(e) => setSortBy(e.target.value)}
+                            className="rounded-xl border border-line bg-paper px-3 py-2 text-xs font-bold text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                        >
+                            <option value="date_desc">Date (Newest first)</option>
+                            <option value="date_asc">Date (Oldest first)</option>
+                            <option value="uploaded">Upload Date (Recent)</option>
+                        </select>
+                    </div>
+                </div>
+            </article>
+
+            {/* Empty State */}
             {receipts.length === 0 && !isLoadingReceipts ? (
                 <div className="animate-enter rounded-[1.5rem] border border-dashed border-line bg-paper/80 p-10 text-center text-muted shadow-card">
                     No receipts found yet. Upload your first receipt from the Home page.
                 </div>
             ) : null}
 
+            {/* Receipts List */}
             <div className="space-y-3">
                 {receipts.map((receipt, index) => {
                     const isSelected = selectedReceiptId === receipt.id
@@ -268,7 +295,7 @@ function ReceiptsPage({
                                     ? 'border-primary/60 bg-paper'
                                     : 'border-line/80 bg-paper/90 hover:border-primary/40',
                             )}
-                            style={{ animationDelay: `${Math.min(index * 70, 320)}ms` }}
+                            style={{ animationDelay: `${Math.min(index * 60, 300)}ms` }}
                         >
                             <button
                                 type="button"
@@ -299,10 +326,17 @@ function ReceiptsPage({
 
                             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                                 <div>
-                                    <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">
-                                        Receipt #{receipt.id}
-                                    </p>
-                                    <h3 className="mt-1 text-base font-semibold text-ink sm:text-lg">
+                                    <div className="flex items-center gap-2">
+                                        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">
+                                            Receipt #{receipt.id}
+                                        </p>
+                                        {receipt.receipt_date ? (
+                                            <span className="rounded-full border border-line/70 bg-surface px-2 py-0.5 text-[10px] font-semibold text-muted">
+                                                {formatDate(receipt.receipt_date)}
+                                            </span>
+                                        ) : null}
+                                    </div>
+                                    <h3 className="mt-1 text-base font-bold text-ink sm:text-lg">
                                         {receipt.data?.supermarket_name || 'Unknown supermarket'}
                                     </h3>
                                     <p className="mt-1 text-sm text-muted">{receiptNarrative(receipt)}</p>
@@ -342,7 +376,6 @@ function ReceiptsPage({
                                         <AuthenticatedReceiptImage
                                             receipt={receipt}
                                             apiBaseUrl={apiBaseUrl}
-                                            apiPassword={apiPassword}
                                         />
                                     </div>
 

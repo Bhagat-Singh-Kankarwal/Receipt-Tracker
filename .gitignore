@@ -4,3 +4,4 @@ __pycache__/
 .env
 .pytest-cache/
 /instance
+**/.env

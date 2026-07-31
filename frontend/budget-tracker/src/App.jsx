@@ -4,35 +4,37 @@ import AppHeader from './components/AppHeader'
 import Navbar from './components/Navbar'
 import DashboardPage from './pages/DashboardPage'
 import HomePage from './pages/HomePage'
+import ItemsPage from './pages/ItemsPage'
 import ReceiptsPage from './pages/ReceiptsPage'
 import { cleanBaseUrl, monthLabel, normalizeCurrency, parseAmount, parseReceiptDate } from './utils/receiptHelpers'
 import { Toaster, toast } from 'sonner'
 
-const DEFAULT_BASE_URL = 'https://receipt-flask.indiamv.com'
+const DEFAULT_BASE_URL =
+    import.meta.env.VITE_API_BASE_URL ||
+    (import.meta.env.DEV ? '' : 'https://receipt-flask.indiamv.com')
 const RECEIPT_PAGE_SIZE = 20
-const PASSWORD_STORAGE_KEY = 'receipt_tracker_api_password'
-
-function getStoredApiPassword() {
-    if (typeof window === 'undefined') {
-        return ''
-    }
-
-    return window.sessionStorage.getItem(PASSWORD_STORAGE_KEY) || ''
-}
 
 function App() {
     const [health, setHealth] = useState({ status: 'idle', text: 'Not checked yet' })
-    const [passwordInput, setPasswordInput] = useState('')
-    const [apiPassword, setApiPassword] = useState(() => getStoredApiPassword())
     const [isAuthenticating, setIsAuthenticating] = useState(false)
     const [authError, setAuthError] = useState('')
     const [isAuthorized, setIsAuthorized] = useState(false)
     const [isRestoringSession, setIsRestoringSession] = useState(true)
+
+    // Login vs Register state
+    const [authMode, setAuthMode] = useState('login') // 'login' | 'register'
+    const [regEmail, setRegEmail] = useState('')
+    const [regPassword, setRegPassword] = useState('')
+    const [currentUser, setCurrentUser] = useState(null)
+
     const [file, setFile] = useState(null)
     const [uploadQueue, setUploadQueue] = useState([])
     const [activeUpload, setActiveUpload] = useState(null)
     const [error, setError] = useState('')
+
+    // Receipts state
     const [receipts, setReceipts] = useState([])
+    const [sortBy, setSortBy] = useState('date_desc')
     const [isLoadingReceipts, setIsLoadingReceipts] = useState(false)
     const [isLoadingMoreReceipts, setIsLoadingMoreReceipts] = useState(false)
     const [hasMoreReceipts, setHasMoreReceipts] = useState(false)
@@ -40,70 +42,34 @@ function App() {
     const [selectedReceiptId, setSelectedReceiptId] = useState(null)
 
     const apiBaseUrl = useMemo(() => cleanBaseUrl(DEFAULT_BASE_URL), [])
-    const apiHeaders = useMemo(() => {
-        if (!apiPassword) {
-            return {}
-        }
-        return { 'X-App-Password': apiPassword }
-    }, [apiPassword])
-
-    useEffect(() => {
-        if (typeof window === 'undefined') {
-            return
-        }
-
-        if (apiPassword) {
-            window.sessionStorage.setItem(PASSWORD_STORAGE_KEY, apiPassword)
-            return
-        }
-
-        window.sessionStorage.removeItem(PASSWORD_STORAGE_KEY)
-    }, [apiPassword])
 
     useEffect(() => {
         let isActive = true
 
         async function restoreSession() {
-            const storedPassword = getStoredApiPassword()
-
             try {
-                const response = await fetch(`${apiBaseUrl}/api/auth/validate`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({ password: storedPassword }),
+                const meRes = await fetch(`${apiBaseUrl}/api/auth/me`, {
+                    credentials: 'include',
                 })
 
-                const payload = await response.json()
-
-                if (!isActive) {
-                    return
+                if (meRes.ok) {
+                    const meData = await meRes.json()
+                    if (meData.authenticated && isActive) {
+                        setIsAuthorized(true)
+                        setCurrentUser(meData.user || null)
+                        setAuthError('')
+                        return
+                    }
                 }
 
-                if (!response.ok || !payload?.success) {
-                    setApiPassword('')
+                if (isActive) {
                     setIsAuthorized(false)
-                    return
+                    setCurrentUser(null)
                 }
-
-                if (payload.password_required && !storedPassword) {
-                    setApiPassword('')
-                    setIsAuthorized(false)
-                    return
-                }
-
-                setApiPassword(storedPassword)
-                setIsAuthorized(true)
-                setAuthError('')
             } catch {
-                if (!isActive) {
-                    return
-                }
-
-                if (storedPassword) {
-                    setApiPassword(storedPassword)
-                    setIsAuthorized(true)
+                if (isActive) {
+                    setIsAuthorized(false)
+                    setCurrentUser(null)
                 }
             } finally {
                 if (isActive) {
@@ -129,7 +95,7 @@ function App() {
             const data = receipt.data || {}
             const amount = parseAmount(data.total)
             const store = (data.supermarket_name || 'Unknown supermarket').trim() || 'Unknown supermarket'
-            const dateSource = data.date || receipt.created_at
+            const dateSource = receipt.receipt_date || data.date || receipt.created_at
             const parsedDate = parseReceiptDate(dateSource)
             const monthKey = !parsedDate
                 ? 'Unknown'
@@ -200,9 +166,10 @@ function App() {
         }
 
         try {
-            const response = await fetch(`${apiBaseUrl}/api/receipts?limit=${RECEIPT_PAGE_SIZE}&offset=${offset}`, {
-                headers: apiHeaders,
-            })
+            const response = await fetch(
+                `${apiBaseUrl}/api/receipts?limit=${RECEIPT_PAGE_SIZE}&offset=${offset}&sort=${sortBy}`,
+                { credentials: 'include' },
+            )
             const payload = await response.json()
 
             if (!response.ok) {
@@ -241,7 +208,7 @@ function App() {
                 setIsLoadingReceipts(false)
             }
         }
-    }, [apiBaseUrl, apiHeaders])
+    }, [apiBaseUrl, sortBy])
 
     const refreshReceipts = useCallback(async () => {
         await loadReceipts({ append: false, offset: 0 })
@@ -280,7 +247,7 @@ function App() {
         }
         void checkHealth()
         void refreshReceipts()
-    }, [checkHealth, isAuthorized, refreshReceipts])
+    }, [checkHealth, isAuthorized, refreshReceipts, sortBy])
 
     const processUpload = useCallback(async (queuedUpload) => {
         setActiveUpload({ id: queuedUpload.id, fileName: queuedUpload.file.name })
@@ -291,7 +258,7 @@ function App() {
 
             const response = await fetch(`${apiBaseUrl}/api/receipts/extract`, {
                 method: 'POST',
-                headers: apiHeaders,
+                credentials: 'include',
                 body: formData,
             })
 
@@ -323,7 +290,7 @@ function App() {
         } finally {
             setActiveUpload(null)
         }
-    }, [apiBaseUrl, apiHeaders, refreshReceipts])
+    }, [apiBaseUrl, refreshReceipts])
 
     useEffect(() => {
         if (!isAuthorized) {
@@ -372,49 +339,73 @@ function App() {
         })
     }
 
-    async function handleValidatePassword(event) {
+    async function handleRegister(event) {
         event.preventDefault()
         setAuthError('')
         setIsAuthenticating(true)
 
         try {
-            const response = await fetch(`${apiBaseUrl}/api/auth/validate`, {
+            const response = await fetch(`${apiBaseUrl}/api/auth/register`, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ password: passwordInput }),
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ email: regEmail, password: regPassword }),
             })
 
             const payload = await response.json()
             if (!response.ok || !payload?.success) {
-                throw new Error(payload?.error || 'Invalid password')
+                throw new Error(payload?.error || 'Registration failed')
             }
 
-            setApiPassword(passwordInput)
             setIsAuthorized(true)
-            setPasswordInput('')
-
-            toast.success('Access granted', {
-                style: {
-                    background: '#FBF5EA',
-                    color: '#2E2218',
-                    border: '1px solid #D6C3AE',
-                },
-            })
-        } catch (requestError) {
-            const message = requestError.message || 'Unable to validate password'
-            setAuthError(message)
-            toast.error(message, {
-                style: {
-                    background: '#FFF1F2',
-                    color: '#881337',
-                    border: '1px solid #FDA4AF',
-                },
-            })
+            setCurrentUser(payload.user)
+            toast.success('Account created successfully!')
+        } catch (err) {
+            setAuthError(err.message || 'Registration failed')
         } finally {
             setIsAuthenticating(false)
         }
+    }
+
+    async function handleUserLogin(event) {
+        event.preventDefault()
+        setAuthError('')
+        setIsAuthenticating(true)
+
+        try {
+            const response = await fetch(`${apiBaseUrl}/api/auth/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({ email: regEmail, password: regPassword }),
+            })
+
+            const payload = await response.json()
+            if (!response.ok || !payload?.success) {
+                throw new Error(payload?.error || 'Invalid login details')
+            }
+
+            setIsAuthorized(true)
+            setCurrentUser(payload.user)
+            toast.success('Welcome back!')
+        } catch (err) {
+            setAuthError(err.message || 'Login failed')
+        } finally {
+            setIsAuthenticating(false)
+        }
+    }
+
+    async function handleLogout() {
+        try {
+            await fetch(`${apiBaseUrl}/api/auth/logout`, {
+                method: 'POST',
+                credentials: 'include',
+            })
+        } catch {
+            // ignore
+        }
+        setIsAuthorized(false)
+        setCurrentUser(null)
     }
 
     if (isRestoringSession) {
@@ -427,7 +418,7 @@ function App() {
                         <section className="w-full rounded-[1.6rem] border border-line/90 bg-panel p-6 text-center shadow-card sm:p-7">
                             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">Protected Workspace</p>
                             <h1 className="mt-2 font-headline text-4xl leading-tight text-ink">Restoring Session</h1>
-                            <p className="mt-2 text-sm text-muted">Checking your access settings...</p>
+                            <p className="mt-2 text-sm text-muted">Checking your user account...</p>
                         </section>
                     </div>
                 </main>
@@ -443,27 +434,86 @@ function App() {
                     <div className="pointer-events-none absolute inset-x-0 top-[-280px] h-[520px] bg-[radial-gradient(circle_at_22%_45%,rgba(155,94,61,0.2),transparent_55%),radial-gradient(circle_at_82%_25%,rgba(95,110,87,0.18),transparent_48%)]" />
                     <div className="relative mx-auto flex min-h-screen max-w-lg items-center px-4 py-8 sm:px-6">
                         <section className="w-full rounded-[1.6rem] border border-line/90 bg-panel p-6 shadow-card sm:p-7">
-                            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">Protected Workspace</p>
-                            <h1 className="mt-2 font-headline text-4xl leading-tight text-ink">Enter Password</h1>
-                            <p className="mt-2 text-sm text-muted">Access is restricted. Enter the app password to continue.</p>
-
-                            <form onSubmit={handleValidatePassword} className="mt-5 space-y-3">
-                                <input
-                                    type="password"
-                                    value={passwordInput}
-                                    onChange={(event) => setPasswordInput(event.target.value)}
-                                    placeholder="Password"
-                                    className="w-full rounded-xl border border-line bg-paper px-3 py-2.5 text-sm text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
-                                    autoFocus
-                                />
+                            <div className="mb-5 flex justify-center gap-6 border-b border-line pb-3">
                                 <button
-                                    type="submit"
-                                    disabled={isAuthenticating || !passwordInput}
-                                    className="w-full rounded-xl bg-primary px-4 py-2.5 text-sm font-semibold tracking-wide text-[#fff8ee] shadow-lift transition duration-300 hover:bg-primary-deep disabled:cursor-not-allowed disabled:bg-primary/60"
+                                    type="button"
+                                    onClick={() => setAuthMode('login')}
+                                    className={`text-base font-bold tracking-wide transition ${authMode === 'login' ? 'border-b-2 border-primary text-primary pb-1' : 'text-muted hover:text-ink'}`}
                                 >
-                                    {isAuthenticating ? 'Validating...' : 'Unlock'}
+                                    Log In
                                 </button>
-                            </form>
+                                <button
+                                    type="button"
+                                    onClick={() => setAuthMode('register')}
+                                    className={`text-base font-bold tracking-wide transition ${authMode === 'register' ? 'border-b-2 border-primary text-primary pb-1' : 'text-muted hover:text-ink'}`}
+                                >
+                                    Register
+                                </button>
+                            </div>
+
+                            {authMode === 'register' ? (
+                                <>
+                                    <h1 className="mt-1 font-headline text-3xl leading-tight text-ink">Create Account</h1>
+                                    <p className="mt-1 text-sm text-muted">Register a personal account to track your receipts.</p>
+
+                                    <form onSubmit={handleRegister} className="mt-5 space-y-3">
+                                        <input
+                                            type="email"
+                                            value={regEmail}
+                                            onChange={(event) => setRegEmail(event.target.value)}
+                                            placeholder="Email address"
+                                            className="w-full rounded-xl border border-line bg-paper px-3.5 py-2.5 text-sm text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                                            required
+                                        />
+                                        <input
+                                            type="password"
+                                            value={regPassword}
+                                            onChange={(event) => setRegPassword(event.target.value)}
+                                            placeholder="Password"
+                                            className="w-full rounded-xl border border-line bg-paper px-3.5 py-2.5 text-sm text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                                            required
+                                        />
+                                        <button
+                                            type="submit"
+                                            disabled={isAuthenticating || !regEmail || !regPassword}
+                                            className="w-full rounded-xl bg-primary px-4 py-3 text-sm font-semibold tracking-wide text-[#fff8ee] shadow-lift transition duration-300 hover:bg-primary-deep disabled:cursor-not-allowed disabled:bg-primary/60"
+                                        >
+                                            {isAuthenticating ? 'Registering...' : 'Register'}
+                                        </button>
+                                    </form>
+                                </>
+                            ) : (
+                                <>
+                                    <h1 className="mt-1 font-headline text-3xl leading-tight text-ink">Welcome Back</h1>
+                                    <p className="mt-1 text-sm text-muted">Log in to access your saved receipt ledger.</p>
+
+                                    <form onSubmit={handleUserLogin} className="mt-5 space-y-3">
+                                        <input
+                                            type="email"
+                                            value={regEmail}
+                                            onChange={(event) => setRegEmail(event.target.value)}
+                                            placeholder="Email address"
+                                            className="w-full rounded-xl border border-line bg-paper px-3.5 py-2.5 text-sm text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                                            required
+                                        />
+                                        <input
+                                            type="password"
+                                            value={regPassword}
+                                            onChange={(event) => setRegPassword(event.target.value)}
+                                            placeholder="Password"
+                                            className="w-full rounded-xl border border-line bg-paper px-3.5 py-2.5 text-sm text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                                            required
+                                        />
+                                        <button
+                                            type="submit"
+                                            disabled={isAuthenticating || !regEmail || !regPassword}
+                                            className="w-full rounded-xl bg-primary px-4 py-3 text-sm font-semibold tracking-wide text-[#fff8ee] shadow-lift transition duration-300 hover:bg-primary-deep disabled:cursor-not-allowed disabled:bg-primary/60"
+                                        >
+                                            {isAuthenticating ? 'Logging in...' : 'Log In'}
+                                        </button>
+                                    </form>
+                                </>
+                            )}
 
                             {authError ? (
                                 <p className="mt-3 text-sm font-semibold text-rose-700">{authError}</p>
@@ -477,7 +527,6 @@ function App() {
 
     return (
         <div>
-
             <Toaster richColors />
             <main className="relative min-h-screen overflow-x-hidden bg-surface font-body text-ink">
                 <div className="pointer-events-none absolute inset-x-0 top-[-280px] h-[520px] bg-[radial-gradient(circle_at_22%_45%,rgba(155,94,61,0.2),transparent_55%),radial-gradient(circle_at_82%_25%,rgba(95,110,87,0.18),transparent_48%)]" />
@@ -485,7 +534,8 @@ function App() {
                 <div className="pointer-events-none absolute -right-20 top-[28rem] h-72 w-72 rounded-full bg-accent/10 blur-3xl" />
 
                 <div className="relative mx-auto max-w-6xl px-4 pb-20 pt-8 sm:px-6 lg:px-8">
-                    <AppHeader health={health} />
+                    <AppHeader health={health} currentUser={currentUser} onLogout={handleLogout} />
+
                     <Navbar />
 
                     <Routes>
@@ -515,9 +565,18 @@ function App() {
                                     selectedReceiptId={selectedReceiptId}
                                     setSelectedReceiptId={setSelectedReceiptId}
                                     apiBaseUrl={apiBaseUrl}
-                                    apiPassword={apiPassword}
                                     onReceiptUpdated={handleReceiptUpdated}
                                     onReceiptDeleted={handleReceiptDeleted}
+                                    sortBy={sortBy}
+                                    setSortBy={setSortBy}
+                                />
+                            }
+                        />
+                        <Route
+                            path="/items"
+                            element={
+                                <ItemsPage
+                                    apiBaseUrl={apiBaseUrl}
                                 />
                             }
                         />
@@ -526,6 +585,7 @@ function App() {
                             element={
                                 <DashboardPage
                                     dashboard={dashboard}
+                                    apiBaseUrl={apiBaseUrl}
                                 />
                             }
                         />
@@ -539,7 +599,6 @@ function App() {
                     ) : null}
                 </div>
             </main>
-
         </div>
     )
 }

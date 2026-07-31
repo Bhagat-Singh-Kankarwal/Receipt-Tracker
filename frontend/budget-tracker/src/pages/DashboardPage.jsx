@@ -4,19 +4,81 @@ import { formatMoney } from '../utils/receiptHelpers'
 
 const CHART_COLORS = ['#9B5E3D', '#C1885F', '#5F6E57', '#B97E4F', '#7C432B', '#8D9D83']
 
-function DashboardPage({ dashboard }) {
+function formatMonthKey(key) {
+    if (!/^\d{4}-\d{2}$/.test(key)) return key
+    const [year, month] = key.split('-')
+    const d = new Date(parseInt(year, 10), parseInt(month, 10) - 1, 1)
+    if (Number.isNaN(d.getTime())) return key
+    return new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' }).format(d)
+}
+
+function DashboardPage({ dashboard, apiBaseUrl }) {
     const monthlyChartCanvasRef = useRef(null)
     const storesChartCanvasRef = useRef(null)
 
     const monthlyChartInstanceRef = useRef(null)
     const storesChartInstanceRef = useRef(null)
 
-    const defaultMonthKey = useMemo(() => {
-        const now = new Date()
-        return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-    }, [])
+    const [topItems, setTopItems] = useState([])
+    const [isLoadingTopItems, setIsLoadingTopItems] = useState(true)
 
+    const availableMonthKeys = useMemo(() => {
+        const keys = Object.keys(dashboard.monthlySpendByMonth || {}).filter((k) => /^\d{4}-\d{2}$/.test(k))
+        keys.sort((a, b) => b.localeCompare(a))
+
+        const now = new Date()
+        const currentKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+
+        if (keys.length === 0) {
+            return [currentKey]
+        }
+        if (!keys.includes(currentKey)) {
+            return [currentKey, ...keys]
+        }
+        return keys
+    }, [dashboard.monthlySpendByMonth])
+
+    const defaultMonthKey = availableMonthKeys[0]
     const [selectedMonthKey, setSelectedMonthKey] = useState(defaultMonthKey)
+
+    // Update selectedMonthKey if available keys change and selected is invalid
+    useEffect(() => {
+        if (!availableMonthKeys.includes(selectedMonthKey)) {
+            setSelectedMonthKey(availableMonthKeys[0])
+        }
+    }, [availableMonthKeys, selectedMonthKey])
+
+    // Fetch Top 5 Most Purchased Items from backend DB
+    useEffect(() => {
+        let isActive = true
+        setIsLoadingTopItems(true)
+
+        async function fetchTopItems() {
+            try {
+                const response = await fetch(`${apiBaseUrl}/api/dashboard/top-items`, {
+                    credentials: 'include',
+                })
+                if (response.ok) {
+                    const data = await response.json()
+                    if (isActive) {
+                        setTopItems(data.top_items || [])
+                    }
+                }
+            } catch {
+                // Ignore non-critical fetch errors
+            } finally {
+                if (isActive) {
+                    setIsLoadingTopItems(false)
+                }
+            }
+        }
+
+        void fetchTopItems()
+
+        return () => {
+            isActive = false
+        }
+    }, [apiBaseUrl])
 
     const compactCurrencyFormatter = useMemo(() => {
         try {
@@ -35,20 +97,10 @@ function DashboardPage({ dashboard }) {
     }, [dashboard.currency])
 
     const selectedMonth = useMemo(() => {
-        const fallbackDate = new Date(`${defaultMonthKey}-01T00:00:00`)
-        const parsed = /^\d{4}-\d{2}$/.test(selectedMonthKey)
-            ? new Date(`${selectedMonthKey}-01T00:00:00`)
-            : fallbackDate
-
-        const safeDate = Number.isNaN(parsed.getTime()) ? fallbackDate : parsed
-        const label = new Intl.DateTimeFormat('en-GB', {
-            month: 'long',
-            year: 'numeric',
-        }).format(safeDate)
+        const label = formatMonthKey(selectedMonthKey)
         const value = dashboard.monthlySpendByMonth?.[selectedMonthKey] || 0
-
         return { label, value }
-    }, [dashboard.monthlySpendByMonth, defaultMonthKey, selectedMonthKey])
+    }, [dashboard.monthlySpendByMonth, selectedMonthKey])
 
     useEffect(() => {
         if (monthlyChartInstanceRef.current) {
@@ -180,11 +232,17 @@ function DashboardPage({ dashboard }) {
         }
     }, [dashboard.currency, dashboard.topStores])
 
+    const maxPurchaseCount = useMemo(() => {
+        if (topItems.length === 0) return 1
+        return Math.max(...topItems.map((item) => item.purchase_count || 1))
+    }, [topItems])
+
     return (
         <section className="mt-6 space-y-5">
             <div className="animate-enter rounded-[1.6rem] border border-line/90 bg-panel p-5 shadow-card">
                 <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">Analytics</p>
                 <h2 className="mt-1 font-headline text-3xl leading-tight text-ink sm:text-4xl">Spending Dashboard</h2>
+
                 <div className="mt-4 grid gap-3 sm:grid-cols-3">
                     <article className="rounded-xl border border-line/85 bg-paper p-3.5">
                         <p className="text-xs uppercase tracking-[0.18em] text-muted">Total Spend</p>
@@ -200,16 +258,22 @@ function DashboardPage({ dashboard }) {
                         </p>
                     </article>
 
+                    {/* Improved Month Spend Card with Select Dropdown */}
                     <article className="rounded-xl border border-line/85 bg-paper p-3.5">
-                        <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center justify-between gap-2">
                             <p className="text-xs uppercase tracking-[0.18em] text-muted">Month Spend</p>
-                            <input
-                                type="month"
+                            <select
                                 value={selectedMonthKey}
-                                onChange={(event) => setSelectedMonthKey(event.target.value || defaultMonthKey)}
-                                className="rounded-md border border-line bg-surface px-2 py-1 text-xs font-semibold text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
-                                aria-label="Select month and year for spend"
-                            />
+                                onChange={(event) => setSelectedMonthKey(event.target.value)}
+                                className="max-w-[140px] truncate rounded-lg border border-line bg-surface px-2 py-1 text-xs font-semibold text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35 cursor-pointer"
+                                aria-label="Select month for spend"
+                            >
+                                {availableMonthKeys.map((key) => (
+                                    <option key={key} value={key}>
+                                        {formatMonthKey(key)}
+                                    </option>
+                                ))}
+                            </select>
                         </div>
                         <p className="mt-1 text-xl font-bold text-ink">
                             {formatMoney(selectedMonth.value, dashboard.currency)}
@@ -221,31 +285,30 @@ function DashboardPage({ dashboard }) {
                 </div>
             </div>
 
-            <article
-                className="animate-enter rounded-[1.5rem] border border-line/90 bg-paper p-5 shadow-card"
-                style={{ animationDelay: '180ms' }}
-            >
-                <h3 className="font-headline text-2xl text-ink">Monthly Spend Trend</h3>
-                {/* <p className="text-sm text-muted">Line chart for the last six months from available receipt dates.</p> */}
-                <div className="mt-4">
-                    {dashboard.monthlyData.length === 0 ? (
-                        <p className="text-sm text-muted">Not enough data for monthly trend yet.</p>
-                    ) : (
-                        <div className="h-72 rounded-xl border border-line/80 bg-surface/70 p-3">
-                            <canvas ref={monthlyChartCanvasRef} aria-label="Monthly spend trend chart" role="img" />
-                        </div>
-                    )}
-                </div>
-            </article>
+            {/* Monthly Trend & Top Stores Grid */}
+            <div className="grid gap-5 lg:grid-cols-2">
+                <article
+                    className="animate-enter rounded-[1.5rem] border border-line/90 bg-paper p-5 shadow-card"
+                    style={{ animationDelay: '180ms' }}
+                >
+                    <h3 className="font-headline text-2xl text-ink">Monthly Spend Trend</h3>
+                    <div className="mt-4">
+                        {dashboard.monthlyData.length === 0 ? (
+                            <p className="text-sm text-muted">Not enough data for monthly trend yet.</p>
+                        ) : (
+                            <div className="h-72 rounded-xl border border-line/80 bg-surface/70 p-3">
+                                <canvas ref={monthlyChartCanvasRef} aria-label="Monthly spend trend chart" role="img" />
+                            </div>
+                        )}
+                    </div>
+                </article>
 
-            <div className="grid gap-3 lg:grid-cols-2">
                 <article
                     className="animate-enter rounded-[1.5rem] border border-line/90 bg-paper p-5 shadow-card"
                     style={{ animationDelay: '240ms' }}
                 >
                     <h3 className="font-headline text-2xl text-ink">Top Stores</h3>
-                    {/* <p className="text-sm text-muted">Distribution of spend by your highest-cost stores.</p> */}
-                    <div className="mt-3">
+                    <div className="mt-4">
                         {dashboard.topStores.length === 0 ? (
                             <p className="text-sm text-muted">No store data yet.</p>
                         ) : (
@@ -256,6 +319,67 @@ function DashboardPage({ dashboard }) {
                     </div>
                 </article>
             </div>
+
+            {/* New Top 5 Most Purchased Items Card */}
+            <article
+                className="animate-enter rounded-[1.5rem] border border-line/90 bg-paper p-5 shadow-card"
+                style={{ animationDelay: '300ms' }}
+            >
+                <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                        <h3 className="font-headline text-2xl text-ink">Top 5 Most Purchased Items</h3>
+                        <p className="text-xs text-muted">Your most frequently bought products across all receipts.</p>
+                    </div>
+                </div>
+
+                <div className="mt-4">
+                    {isLoadingTopItems ? (
+                        <div className="space-y-2">
+                            {[1, 2, 3].map((i) => (
+                                <div key={i} className="h-12 animate-pulse rounded-xl border border-line bg-surface/60" />
+                            ))}
+                        </div>
+                    ) : topItems.length === 0 ? (
+                        <p className="py-4 text-center text-sm text-muted">No item purchase data available yet.</p>
+                    ) : (
+                        <div className="space-y-2.5">
+                            {topItems.map((item, index) => {
+                                const fillPercentage = Math.min(100, Math.round((item.purchase_count / maxPurchaseCount) * 100))
+                                return (
+                                    <div
+                                        key={item.item_name}
+                                        className="relative overflow-hidden rounded-xl border border-line/75 bg-surface/90 p-3 transition hover:border-primary/40"
+                                    >
+                                        {/* Background Progress Bar */}
+                                        <div
+                                            className="absolute inset-y-0 left-0 bg-primary/10 transition-all duration-500"
+                                            style={{ width: `${fillPercentage}%` }}
+                                        />
+
+                                        <div className="relative z-10 flex items-center justify-between gap-3">
+                                            <div className="flex items-center gap-3 min-w-0">
+                                                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/20 text-xs font-bold text-primary">
+                                                    #{index + 1}
+                                                </span>
+                                                <span className="truncate text-sm font-bold text-ink">{item.item_name}</span>
+                                            </div>
+
+                                            <div className="flex items-center gap-4 shrink-0 text-right">
+                                                <span className="rounded-full border border-line bg-paper px-2.5 py-0.5 text-xs font-semibold text-muted">
+                                                    {item.purchase_count} {item.purchase_count === 1 ? 'time' : 'times'}
+                                                </span>
+                                                <span className="text-sm font-bold text-primary min-w-[70px]">
+                                                    {formatMoney(item.total_spent, dashboard.currency)}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )
+                            })}
+                        </div>
+                    )}
+                </div>
+            </article>
         </section>
     )
 }

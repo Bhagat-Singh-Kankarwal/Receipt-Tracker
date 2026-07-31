@@ -1,16 +1,19 @@
 import json
+import math
 import os
+import re
 from io import BytesIO
-from datetime import datetime, timezone
+from datetime import datetime, date, timezone
 from typing import Any
 
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, session, g
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
 from google import genai
 from google.genai import types
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
+from werkzeug.security import generate_password_hash, check_password_hash
 
 
 load_dotenv()
@@ -31,24 +34,30 @@ PROMPT = (
 ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 DEFAULT_MODEL = "gemma-4-26b-a4b-it"
-JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "70"))
-APP_PASSWORD = (os.getenv("PASSWORD") or "").strip()
+JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "75"))
 ALLOWED_ORIGIN = (os.getenv("ALLOWED_ORIGIN") or "").strip()
+SECRET_KEY = os.getenv("SECRET_KEY", "receipt-tracker-secret-key-2026")
 
 app = Flask(__name__)
+app.secret_key = SECRET_KEY
+
+app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///receipt_tracker.db"
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["SESSION_COOKIE_SAMESITE"] = "None"
+app.config["SESSION_COOKIE_SECURE"] = True
+
 if ALLOWED_ORIGIN:
     CORS(
         app,
         resources={r"/*": {"origins": [ALLOWED_ORIGIN]}},
         methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "X-App-Password"],
+        allow_headers=["Content-Type"],
+        supports_credentials=True,
     )
 else:
-    CORS(app)
-application = app
-app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv("DATABASE_URL", "sqlite:///receipt_tracker.db")
-app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    CORS(app, supports_credentials=True)
 
+application = app
 db = SQLAlchemy(app)
 
 
@@ -56,20 +65,49 @@ class InvalidImageError(Exception):
     pass
 
 
-class Receipt(db.Model):
-    __tablename__ = "receipts"
+# Database Models
+class User(db.Model):
+    __tablename__ = "users"
 
     id = db.Column(db.Integer, primary_key=True)
-    filename = db.Column(db.String(255), nullable=False)
-    mime_type = db.Column(db.String(100), nullable=False)
-    image_blob = db.Column(db.LargeBinary, nullable=False)
-    extracted_json = db.Column(db.Text, nullable=False)
-    model_name = db.Column(db.String(120), nullable=False)
+    email = db.Column(db.String(255), unique=True, nullable=False, index=True)
+    password_hash = db.Column(db.String(255), nullable=False)
     created_at = db.Column(
         db.DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(timezone.utc),
     )
+
+    receipts = db.relationship("Receipt", backref="user", lazy=True, cascade="all, delete-orphan")
+    items = db.relationship("ReceiptItem", backref="user", lazy=True, cascade="all, delete-orphan")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "email": self.email,
+            "created_at": self.created_at.isoformat(),
+        }
+
+
+class Receipt(db.Model):
+    __tablename__ = "receipts"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    filename = db.Column(db.String(255), nullable=False)
+    mime_type = db.Column(db.String(100), nullable=False)
+    image_blob = db.Column(db.LargeBinary, nullable=False)
+    extracted_json = db.Column(db.Text, nullable=False)
+    model_name = db.Column(db.String(120), nullable=False)
+    receipt_date = db.Column(db.Date, nullable=True, index=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        index=True,
+    )
+
+    items = db.relationship("ReceiptItem", backref="receipt", lazy=True, cascade="all, delete-orphan")
 
     def to_dict(self) -> dict[str, Any]:
         parsed: Any
@@ -80,18 +118,49 @@ class Receipt(db.Model):
 
         return {
             "id": self.id,
+            "user_id": self.user_id,
             "filename": self.filename,
             "mime_type": self.mime_type,
             "model": self.model_name,
+            "receipt_date": self.receipt_date.isoformat() if self.receipt_date else None,
             "created_at": self.created_at.isoformat(),
             "data": parsed,
         }
 
 
+class ReceiptItem(db.Model):
+    __tablename__ = "receipt_items"
+
+    id = db.Column(db.Integer, primary_key=True)
+    receipt_id = db.Column(db.Integer, db.ForeignKey("receipts.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    item_name = db.Column(db.String(512), nullable=False, index=True)
+    price_raw = db.Column(db.String(64), nullable=True)
+    price_amount = db.Column(db.Numeric(10, 2), nullable=True, index=True)
+    receipt_date = db.Column(db.Date, nullable=True, index=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "receipt_id": self.receipt_id,
+            "item_name": self.item_name,
+            "price_raw": self.price_raw,
+            "price_amount": float(self.price_amount) if self.price_amount is not None else None,
+            "receipt_date": self.receipt_date.isoformat() if self.receipt_date else None,
+        }
+
+
 with app.app_context():
+    os.makedirs(app.instance_path, exist_ok=True)
     db.create_all()
 
 
+# Helper Functions
 def get_client() -> genai.Client:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -147,6 +216,57 @@ def normalize_receipt_payload(data: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def parse_date_string(date_str: str | None) -> date | None:
+    if not date_str or not isinstance(date_str, str):
+        return None
+    text = date_str.strip()
+    if not text:
+        return None
+
+    # YYYY-MM-DD
+    match = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", text)
+    if match:
+        try:
+            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            pass
+
+    # DD.MM.YYYY or DD/MM/YYYY
+    match = re.match(r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})", text)
+    if match:
+        try:
+            y = int(match.group(3))
+            if y < 100:
+                y += 2000
+            return date(y, int(match.group(2)), int(match.group(1)))
+        except ValueError:
+            pass
+
+    return None
+
+
+def parse_price_amount(price_str: str | None) -> float | None:
+    if not price_str or not isinstance(price_str, str):
+        return None
+    cleaned = re.sub(r"[^\d,.-]", "", price_str.strip())
+    if not cleaned:
+        return None
+
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        cleaned = cleaned.replace(",", ".")
+
+    try:
+        val = float(cleaned)
+        return val if not math.isnan(val) else None
+    except ValueError:
+        return None
+
+
 def infer_receipt(image_bytes: bytes, mime_type: str) -> tuple[dict[str, Any], str]:
     model_name = os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
     client = get_client()
@@ -170,11 +290,17 @@ def normalize_filename_to_jpg(filename: str) -> str:
 
 
 def compress_image_to_jpeg(image_bytes: bytes) -> bytes:
+    """Compresses image to JPEG while automatically processing EXIF orientation & auto portrait rotation."""
     quality = max(30, min(JPEG_QUALITY, 95))
     input_buffer = BytesIO(image_bytes)
 
     try:
         with Image.open(input_buffer) as img:
+            img = ImageOps.exif_transpose(img)
+
+            if img.width > img.height:
+                img = img.rotate(-90, expand=True)
+
             if img.mode in ("RGBA", "LA"):
                 background = Image.new("RGB", img.size, (255, 255, 255))
                 background.paste(img, mask=img.getchannel("A"))
@@ -189,6 +315,67 @@ def compress_image_to_jpeg(image_bytes: bytes) -> bytes:
         raise InvalidImageError("Uploaded file is not a valid image.") from exc
 
 
+def sync_receipt_items(receipt: Receipt, payload_data: dict[str, Any]) -> None:
+    """Syncs items into receipt_items table for normalized item searching."""
+    ReceiptItem.query.filter_by(receipt_id=receipt.id).delete()
+
+    parsed_date = parse_date_string(payload_data.get("date"))
+    receipt.receipt_date = parsed_date
+
+    items = payload_data.get("items")
+    if isinstance(items, list):
+        for item_entry in items:
+            if not isinstance(item_entry, dict):
+                continue
+            name = (item_entry.get("item") or "").strip()
+            if not name:
+                continue
+
+            price_raw = item_entry.get("price")
+            price_raw_str = str(price_raw).strip() if price_raw is not None else None
+            price_amount = parse_price_amount(price_raw_str)
+
+            db_item = ReceiptItem(
+                receipt_id=receipt.id,
+                user_id=receipt.user_id,
+                item_name=name,
+                price_raw=price_raw_str,
+                price_amount=price_amount,
+                receipt_date=parsed_date,
+            )
+            db.session.add(db_item)
+
+
+# Authentication Middleware
+def get_current_user() -> User | None:
+    user_id = session.get("user_id")
+    if user_id:
+        return User.query.get(user_id)
+    return None
+
+
+@app.before_request
+def check_authentication() -> Response | tuple[Any, int] | None:
+    if request.method == "OPTIONS":
+        return None
+
+    path = request.path or ""
+    if not path.startswith("/api/"):
+        return None
+
+    # Exclude public auth endpoints and health check
+    if path in ("/api/auth/login", "/api/auth/register", "/api/auth/me", "/health"):
+        return None
+
+    user = get_current_user()
+    if not user:
+        return jsonify({"error": "Unauthorized. Please log in."}), 401
+
+    g.current_user = user
+    return None
+
+
+# Authentication Endpoints
 @app.get("/")
 def root() -> tuple[Any, int]:
     return jsonify({"message": "Receipt API is running."}), 200
@@ -199,49 +386,65 @@ def health() -> tuple[Any, int]:
     return jsonify({"status": "ok"}), 200
 
 
-@app.before_request
-def protect_api_routes() -> Response | tuple[Any, int] | None:
-    if not APP_PASSWORD:
-        return None
-
-    if request.method == "OPTIONS":
-        return None
-
-    path = request.path or ""
-    if not path.startswith("/api/"):
-        return None
-
-    if path == "/api/auth/validate":
-        return None
-
-    provided_password = request.headers.get("X-App-Password", "")
-    if provided_password != APP_PASSWORD:
-        return jsonify({"error": "Unauthorized."}), 401
-
-    return None
+@app.get("/api/auth/me")
+def auth_me() -> tuple[Any, int]:
+    user = get_current_user()
+    if not user:
+        return jsonify({"authenticated": False}), 401
+    return jsonify({"authenticated": True, "user": user.to_dict()}), 200
 
 
-@app.post("/api/auth/validate")
-def validate_password() -> tuple[Any, int]:
-    if not APP_PASSWORD:
-        return jsonify({"success": True, "password_required": False}), 200
+@app.post("/api/auth/register")
+def register() -> tuple[Any, int]:
+    payload = request.get_json(silent=True) or {}
+    email = (payload.get("email") or "").strip().lower()
+    password = payload.get("password") or ""
 
-    payload = request.get_json(silent=True)
-    if not isinstance(payload, dict):
-        return jsonify({"error": "Request body must be a JSON object.", "success": False}), 400
+    if not email or "@" not in email:
+        return jsonify({"error": "Valid email address is required."}), 400
 
-    provided_password = payload.get("password")
-    if not isinstance(provided_password, str):
-        return jsonify({"error": "Password is required.", "success": False}), 400
+    if len(password) < 4:
+        return jsonify({"error": "Password must be at least 4 characters long."}), 400
 
-    if provided_password != APP_PASSWORD:
-        return jsonify({"error": "Invalid password.", "success": False}), 401
+    if User.query.filter_by(email=email).first():
+        return jsonify({"error": "An account with this email already exists."}), 400
 
-    return jsonify({"success": True, "password_required": True}), 200
+    user = User(
+        email=email,
+        password_hash=generate_password_hash(password),
+    )
+    db.session.add(user)
+    db.session.commit()
+
+    session["user_id"] = user.id
+    return jsonify({"success": True, "user": user.to_dict()}), 201
 
 
+@app.post("/api/auth/login")
+def login() -> tuple[Any, int]:
+    payload = request.get_json(silent=True) or {}
+    email = (payload.get("email") or "").strip().lower()
+    password = payload.get("password") or ""
+
+    user = User.query.filter_by(email=email).first()
+    if not user or not check_password_hash(user.password_hash, password):
+        return jsonify({"error": "Invalid email or password."}), 401
+
+    session["user_id"] = user.id
+    return jsonify({"success": True, "user": user.to_dict()}), 200
+
+
+@app.post("/api/auth/logout")
+def logout() -> tuple[Any, int]:
+    session.pop("user_id", None)
+    return jsonify({"success": True}), 200
+
+
+# Receipt API Endpoints
 @app.post("/api/receipts/extract")
 def extract_receipt() -> tuple[Any, int]:
+    user = g.current_user
+
     if "file" not in request.files:
         return jsonify({"error": "No file uploaded. Use form-data field named 'file'."}), 400
 
@@ -273,12 +476,17 @@ def extract_receipt() -> tuple[Any, int]:
         )
 
         receipt = Receipt()
+        receipt.user_id = user.id
         receipt.filename = normalize_filename_to_jpg(uploaded_file.filename)
         receipt.mime_type = compressed_mime_type
         receipt.image_blob = compressed_image_bytes
         receipt.extracted_json = json.dumps(extracted, ensure_ascii=False)
         receipt.model_name = os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+
         db.session.add(receipt)
+        db.session.flush()
+
+        sync_receipt_items(receipt, extracted)
         db.session.commit()
 
         return (
@@ -308,12 +516,23 @@ def extract_receipt() -> tuple[Any, int]:
 
 @app.get("/api/receipts")
 def list_receipts() -> tuple[Any, int]:
+    user = g.current_user
+
     limit = request.args.get("limit", default=20, type=int) or 20
     limit = max(1, min(limit, 100))
     offset = request.args.get("offset", default=0, type=int) or 0
     offset = max(0, offset)
+    sort_by = request.args.get("sort", default="date_desc", type=str)
 
-    base_query = Receipt.query.order_by(Receipt.created_at.desc(), Receipt.id.desc())
+    base_query = Receipt.query.filter_by(user_id=user.id)
+
+    if sort_by == "date_asc":
+        base_query = base_query.order_by(Receipt.receipt_date.asc().nullslast(), Receipt.id.asc())
+    elif sort_by == "uploaded":
+        base_query = base_query.order_by(Receipt.created_at.desc(), Receipt.id.desc())
+    else:  # date_desc
+        base_query = base_query.order_by(Receipt.receipt_date.desc().nullslast(), Receipt.id.desc())
+
     total = base_query.count()
     receipts = base_query.offset(offset).limit(limit).all()
 
@@ -329,6 +548,7 @@ def list_receipts() -> tuple[Any, int]:
                 "offset": offset,
                 "has_more": has_more,
                 "next_offset": next_offset if has_more else None,
+                "sort": sort_by,
                 "receipts": [r.to_dict() for r in receipts],
             }
         ),
@@ -338,7 +558,8 @@ def list_receipts() -> tuple[Any, int]:
 
 @app.get("/api/receipts/<int:receipt_id>")
 def get_receipt(receipt_id: int) -> tuple[Any, int]:
-    receipt = Receipt.query.get(receipt_id)
+    user = g.current_user
+    receipt = Receipt.query.filter_by(id=receipt_id, user_id=user.id).first()
     if not receipt:
         return jsonify({"error": "Receipt not found."}), 404
     return jsonify(receipt.to_dict()), 200
@@ -346,7 +567,8 @@ def get_receipt(receipt_id: int) -> tuple[Any, int]:
 
 @app.patch("/api/receipts/<int:receipt_id>")
 def update_receipt(receipt_id: int) -> tuple[Any, int]:
-    receipt = Receipt.query.get(receipt_id)
+    user = g.current_user
+    receipt = Receipt.query.filter_by(id=receipt_id, user_id=user.id).first()
     if not receipt:
         return jsonify({"error": "Receipt not found."}), 404
 
@@ -410,7 +632,10 @@ def update_receipt(receipt_id: int) -> tuple[Any, int]:
     if not did_update:
         return jsonify({"error": "No updatable fields provided."}), 400
 
-    receipt.extracted_json = json.dumps(normalize_receipt_payload(merged_data), ensure_ascii=False)
+    normalized_payload = normalize_receipt_payload(merged_data)
+    receipt.extracted_json = json.dumps(normalized_payload, ensure_ascii=False)
+
+    sync_receipt_items(receipt, normalized_payload)
     db.session.commit()
 
     return jsonify({"success": True, "receipt": receipt.to_dict()}), 200
@@ -418,7 +643,8 @@ def update_receipt(receipt_id: int) -> tuple[Any, int]:
 
 @app.delete("/api/receipts/<int:receipt_id>")
 def delete_receipt(receipt_id: int) -> tuple[Any, int]:
-    receipt = Receipt.query.get(receipt_id)
+    user = g.current_user
+    receipt = Receipt.query.filter_by(id=receipt_id, user_id=user.id).first()
     if not receipt:
         return jsonify({"error": "Receipt not found."}), 404
 
@@ -430,13 +656,176 @@ def delete_receipt(receipt_id: int) -> tuple[Any, int]:
 
 @app.get("/api/receipts/<int:receipt_id>/image")
 def get_receipt_image(receipt_id: int) -> Response | tuple[Any, int]:
-    receipt = Receipt.query.get(receipt_id)
+    user = g.current_user
+    receipt = Receipt.query.filter_by(id=receipt_id, user_id=user.id).first()
     if not receipt:
         return jsonify({"error": "Receipt not found."}), 404
 
     response = Response(receipt.image_blob, mimetype=receipt.mime_type)
     response.headers["Content-Disposition"] = f'inline; filename="{receipt.filename}"'
     return response
+
+
+# Scalable Items Search & Analytics Endpoints
+@app.get("/api/items/months")
+def get_available_months() -> tuple[Any, int]:
+    """Returns available YYYY-MM months for filtering items."""
+    user = g.current_user
+    dates = (
+        db.session.query(ReceiptItem.receipt_date)
+        .filter(ReceiptItem.user_id == user.id, ReceiptItem.receipt_date.isnot(None))
+        .distinct()
+        .order_by(ReceiptItem.receipt_date.desc())
+        .all()
+    )
+
+    months_set = set()
+    for (d,) in dates:
+        if d:
+            months_set.add(d.strftime("%Y-%m"))
+
+    months_list = sorted(list(months_set), reverse=True)
+    return jsonify({"months": months_list}), 200
+
+
+@app.get("/api/items/search")
+def search_items() -> tuple[Any, int]:
+    """Scalable database-level search for items across all user receipts with month filtering."""
+    user = g.current_user
+    query_str = (request.args.get("q") or "").strip()
+    month_filter = (request.args.get("month") or "").strip()
+
+    items_query = db.session.query(ReceiptItem, Receipt.filename, Receipt.extracted_json).join(
+        Receipt, ReceiptItem.receipt_id == Receipt.id
+    ).filter(ReceiptItem.user_id == user.id)
+
+    if query_str:
+        items_query = items_query.filter(ReceiptItem.item_name.ilike(f"%{query_str}%"))
+
+    if month_filter and re.match(r"^\d{4}-\d{2}$", month_filter):
+        year, month = map(int, month_filter.split("-"))
+        start_dt = date(year, month, 1)
+        if month == 12:
+            end_dt = date(year + 1, 1, 1)
+        else:
+            end_dt = date(year, month + 1, 1)
+        items_query = items_query.filter(
+            ReceiptItem.receipt_date >= start_dt,
+            ReceiptItem.receipt_date < end_dt,
+        )
+
+    results = items_query.order_by(ReceiptItem.receipt_date.desc().nullslast(), ReceiptItem.id.desc()).all()
+
+    aggregated: dict[str, dict[str, Any]] = {}
+    total_spent = 0.0
+
+    for item, filename, extracted_json_str in results:
+        parsed_json = {}
+        try:
+            parsed_json = json.loads(extracted_json_str)
+        except json.JSONDecodeError:
+            pass
+
+        supermarket = parsed_json.get("supermarket_name") or "Unknown Supermarket"
+        currency = parsed_json.get("currency") or "EUR"
+
+        item_key = item.item_name.strip()
+        price_val = float(item.price_amount) if item.price_amount is not None else None
+
+        if price_val is not None:
+            total_spent += price_val
+
+        if item_key not in aggregated:
+            aggregated[item_key] = {
+                "item_name": item_key,
+                "count": 0,
+                "total_spent": 0.0,
+                "prices": [],
+                "currency": currency,
+                "instances": [],
+            }
+
+        entry = aggregated[item_key]
+        entry["count"] += 1
+
+        if price_val is not None:
+            entry["total_spent"] += price_val
+            entry["prices"].append(price_val)
+
+        entry["instances"].append(
+            {
+                "id": item.id,
+                "receipt_id": item.receipt_id,
+                "supermarket": supermarket,
+                "currency": currency,
+                "price_raw": item.price_raw,
+                "price_amount": price_val,
+                "date": item.receipt_date.isoformat() if item.receipt_date else None,
+            }
+        )
+
+    output_items = []
+    for item_key, entry in sorted(aggregated.items(), key=lambda x: x[1]["total_spent"], reverse=True):
+        prices = entry["prices"]
+        min_price = min(prices) if prices else None
+        max_price = max(prices) if prices else None
+        avg_price = (sum(prices) / len(prices)) if prices else None
+
+        output_items.append(
+            {
+                "item_name": entry["item_name"],
+                "count": entry["count"],
+                "total_spent": round(entry["total_spent"], 2),
+                "currency": entry["currency"],
+                "min_price": round(min_price, 2) if min_price is not None else None,
+                "max_price": round(max_price, 2) if max_price is not None else None,
+                "avg_price": round(avg_price, 2) if avg_price is not None else None,
+                "instances": entry["instances"],
+            }
+        )
+
+    return (
+        jsonify(
+            {
+                "query": query_str,
+                "month": month_filter,
+                "total_records": len(results),
+                "total_unique_items": len(output_items),
+                "total_spend": round(total_spent, 2),
+                "items": output_items,
+            }
+        ),
+        200,
+    )
+
+
+@app.get("/api/dashboard/top-items")
+def get_top_items() -> tuple[Any, int]:
+    """Returns top 5 most purchased items for the authenticated user."""
+    user = g.current_user
+    top_query = (
+        db.session.query(
+            ReceiptItem.item_name,
+            db.func.count(ReceiptItem.id).label("purchase_count"),
+            db.func.sum(ReceiptItem.price_amount).label("total_spent"),
+        )
+        .filter(ReceiptItem.user_id == user.id)
+        .group_by(ReceiptItem.item_name)
+        .order_by(db.desc("purchase_count"), db.desc("total_spent"))
+        .limit(5)
+        .all()
+    )
+
+    top_items = [
+        {
+            "item_name": item_name,
+            "purchase_count": purchase_count,
+            "total_spent": round(float(total_spent), 2) if total_spent is not None else 0.0,
+        }
+        for item_name, purchase_count, total_spent in top_query
+    ]
+
+    return jsonify({"top_items": top_items}), 200
 
 
 if __name__ == "__main__":
