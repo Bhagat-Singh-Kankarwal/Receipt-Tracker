@@ -1,3 +1,4 @@
+import base64
 import json
 import math
 import os
@@ -10,8 +11,7 @@ from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request, session, g
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
-from google import genai
-from google.genai import types
+from groq import Groq
 from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -33,7 +33,7 @@ PROMPT = (
 
 ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
-DEFAULT_MODEL = "gemma-4-26b-a4b-it"
+DEFAULT_MODEL = "qwen/qwen3.6-27b"
 JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "75"))
 ALLOWED_ORIGIN = (os.getenv("ALLOWED_ORIGIN") or "").strip()
 SECRET_KEY = os.getenv("SECRET_KEY", "receipt-tracker-secret-key-2026")
@@ -161,11 +161,25 @@ with app.app_context():
 
 
 # Helper Functions
-def get_client() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY")
+def get_groq_client() -> Groq:
+    api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
-        raise RuntimeError("Missing GEMINI_API_KEY in environment variables.")
-    return genai.Client(api_key=api_key)
+        raise RuntimeError("Missing GROQ_API_KEY in environment variables.")
+    return Groq(api_key=api_key)
+
+
+def clean_llm_output(text: str) -> tuple[str, str | None]:
+    if not text:
+        return "", None
+
+    think_match = re.search(r"<think>(.*?)</think>", text, flags=re.DOTALL | re.IGNORECASE)
+    thinking_process = think_match.group(1).strip() if think_match else None
+
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    return cleaned, thinking_process
 
 
 def parse_json_from_text(text: str) -> dict[str, Any]:
@@ -268,19 +282,44 @@ def parse_price_amount(price_str: str | None) -> float | None:
 
 
 def infer_receipt(image_bytes: bytes, mime_type: str) -> tuple[dict[str, Any], str]:
-    model_name = os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
-    client = get_client()
+    model_name = os.getenv("GROQ_MODEL", DEFAULT_MODEL)
+    client = get_groq_client()
 
-    response = client.models.generate_content(
+    base64_image = base64.b64encode(image_bytes).decode("utf-8")
+    data_url = f"data:{mime_type};base64,{base64_image}"
+
+    completion = client.chat.completions.create(
         model=model_name,
-        contents=[
-            types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
-            PROMPT,
+        messages=[
+            {
+                "role": "system",
+                "content": PROMPT,
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Extract all data from this supermarket receipt.",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": data_url,
+                        },
+                    },
+                ],
+            },
         ],
+        temperature=0.2,
+        max_completion_tokens=2048,
+        top_p=0.95,
+        stream=False,
     )
 
-    raw_text = (response.text or "").strip()
-    parsed = parse_json_from_text(raw_text)
+    raw_text = (completion.choices[0].message.content or "").strip()
+    cleaned_text, _ = clean_llm_output(raw_text)
+    parsed = parse_json_from_text(cleaned_text)
     return normalize_receipt_payload(parsed), raw_text
 
 
@@ -481,7 +520,7 @@ def extract_receipt() -> tuple[Any, int]:
         receipt.mime_type = compressed_mime_type
         receipt.image_blob = compressed_image_bytes
         receipt.extracted_json = json.dumps(extracted, ensure_ascii=False)
-        receipt.model_name = os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
+        receipt.model_name = os.getenv("GROQ_MODEL", DEFAULT_MODEL)
 
         db.session.add(receipt)
         db.session.flush()
@@ -494,7 +533,7 @@ def extract_receipt() -> tuple[Any, int]:
                 {
                     "success": True,
                     "receipt_id": receipt.id,
-                    "model": os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
+                    "model": os.getenv("GROQ_MODEL", DEFAULT_MODEL),
                     "original_size_bytes": len(original_image_bytes),
                     "compressed_size_bytes": len(compressed_image_bytes),
                     "data": extracted,
