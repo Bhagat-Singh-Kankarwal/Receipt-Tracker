@@ -514,6 +514,39 @@ def extract_receipt() -> tuple[Any, int]:
             mime_type=compressed_mime_type,
         )
 
+        force_save = (request.args.get("force") == "true") or (request.form.get("force") == "true")
+
+        if not force_save:
+            extracted_store = (extracted.get("supermarket_name") or "").strip().lower()
+            extracted_total = (extracted.get("total") or "").strip()
+            extracted_date_str = (extracted.get("date") or "").strip()
+            parsed_date = parse_date_string(extracted_date_str)
+
+            if extracted_store and extracted_total:
+                existing_receipts = Receipt.query.filter_by(user_id=user.id).all()
+                for r in existing_receipts:
+                    try:
+                        r_data = json.loads(r.extracted_json or "{}")
+                        r_store = (r_data.get("supermarket_name") or "").strip().lower()
+                        r_total = (r_data.get("total") or "").strip()
+                        r_date = parse_date_string(r_data.get("date"))
+
+                        if r_store == extracted_store and r_total == extracted_total:
+                            if (parsed_date and r_date and parsed_date == r_date) or not parsed_date or not r_date:
+                                return (
+                                    jsonify(
+                                        {
+                                            "error": f"Duplicate receipt detected for {extracted.get('supermarket_name')} ({extracted.get('total')}).",
+                                            "is_duplicate": True,
+                                            "existing_receipt_id": r.id,
+                                            "data": extracted,
+                                        }
+                                    ),
+                                    409,
+                                )
+                    except Exception:
+                        continue
+
         receipt = Receipt()
         receipt.user_id = user.id
         receipt.filename = normalize_filename_to_jpg(uploaded_file.filename)
@@ -837,15 +870,27 @@ def search_items() -> tuple[Any, int]:
             }
         )
 
+    limit = request.args.get("limit", default=20, type=int) or 20
+    limit = max(1, min(limit, 100))
+    offset = request.args.get("offset", default=0, type=int) or 0
+    offset = max(0, offset)
+
+    total_unique_items = len(output_items)
+    paginated_items = output_items[offset : offset + limit]
+    has_more = (offset + limit) < total_unique_items
+    next_offset = offset + len(paginated_items)
+
     return (
         jsonify(
             {
                 "query": query_str,
                 "month": month_filter,
                 "total_records": len(results),
-                "total_unique_items": len(output_items),
+                "total_unique_items": total_unique_items,
                 "total_spend": round(total_spent, 2),
-                "items": output_items,
+                "items": paginated_items,
+                "has_more": has_more,
+                "next_offset": next_offset,
             }
         ),
         200,

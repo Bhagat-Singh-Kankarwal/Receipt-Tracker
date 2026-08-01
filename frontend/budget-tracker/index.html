@@ -13,27 +13,28 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       tailwind.config = {
+        darkMode: 'class',
         theme: {
           extend: {
             colors: {
-              surface: "#F3EBDD",
-              panel: "#F6EBD8",
-              paper: "#FBF5EA",
-              ink: "#2E2218",
-              muted: "#6F5D4D",
-              line: "#D6C3AE",
-              primary: "#9B5E3D",
-              "primary-deep": "#7C432B",
-              accent: "#5F6E57",
-              "accent-soft": "#E1E7D7",
-              highlight: "#C1885F",
+              surface: "var(--color-surface)",
+              panel: "var(--color-panel)",
+              paper: "var(--color-paper)",
+              ink: "var(--color-ink)",
+              muted: "var(--color-muted)",
+              line: "var(--color-line)",
+              primary: "var(--color-primary)",
+              "primary-deep": "var(--color-primary-deep)",
+              accent: "var(--color-accent)",
+              "accent-soft": "var(--color-accent-soft)",
+              highlight: "var(--color-highlight)",
             },
             fontFamily: {
               headline: ["Cormorant Garamond", "serif"],
               body: ["Manrope", "sans-serif"],
             },
             boxShadow: {
-              card: "0 16px 38px rgba(107, 82, 60, 0.16)",
+              card: "0 16px 38px rgba(0, 0, 0, 0.25)",
               lift: "0 10px 22px rgba(123, 78, 47, 0.24)",
             },
           },

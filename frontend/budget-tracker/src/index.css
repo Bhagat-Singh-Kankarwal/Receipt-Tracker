@@ -4,6 +4,32 @@
 
 :root {
   color-scheme: light;
+  --color-surface: #F3EBDD;
+  --color-panel: #F6EBD8;
+  --color-paper: #FBF5EA;
+  --color-ink: #2E2218;
+  --color-muted: #6F5D4D;
+  --color-line: #D6C3AE;
+  --color-primary: #9B5E3D;
+  --color-primary-deep: #7C432B;
+  --color-accent: #5F6E57;
+  --color-accent-soft: #E1E7D7;
+  --color-highlight: #C1885F;
+}
+
+html.dark {
+  color-scheme: dark;
+  --color-surface: #120E0C;
+  --color-panel: #1A1410;
+  --color-paper: #241D17;
+  --color-ink: #F5EBE1;
+  --color-muted: #B4A090;
+  --color-line: #3D3228;
+  --color-primary: #D48C63;
+  --color-primary-deep: #B56E47;
+  --color-accent: #8DA083;
+  --color-accent-soft: #2C3827;
+  --color-highlight: #E2A67C;
 }
 
 html,
@@ -15,22 +41,9 @@ body,
 body {
   margin: 0;
   font-family: Manrope, sans-serif;
-  background-color: #f3ebdd;
-  background-image:
-    radial-gradient(
-      circle at 12% -8%,
-      rgba(155, 94, 61, 0.28),
-      transparent 34%
-    ),
-    radial-gradient(circle at 88% 10%, rgba(95, 110, 87, 0.2), transparent 33%),
-    radial-gradient(
-      circle at 52% 120%,
-      rgba(193, 136, 95, 0.15),
-      transparent 45%
-    ),
-    linear-gradient(140deg, #f4edde 0%, #efe2cf 45%, #f9f2e5 100%);
-  background-attachment: fixed;
-  color: #2e2218;
+  background-color: var(--color-surface);
+  color: var(--color-ink);
+  transition: background-color 300ms ease, color 300ms ease;
 }
 
 #root {

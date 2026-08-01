@@ -1,9 +1,30 @@
+import { useEffect, useState } from 'react'
+
 function AppHeader({ health, currentUser, onLogout, isOnline = true }) {
+    const [isDark, setIsDark] = useState(() => {
+        if (typeof window !== 'undefined') {
+            return localStorage.getItem('theme') === 'dark' || document.documentElement.classList.contains('dark')
+        }
+        return false
+    })
+
+    useEffect(() => {
+        if (isDark) {
+            document.documentElement.classList.add('dark')
+            localStorage.setItem('theme', 'dark')
+        } else {
+            document.documentElement.classList.remove('dark')
+            localStorage.setItem('theme', 'light')
+        }
+    }, [isDark])
+
+    const toggleTheme = () => setIsDark((prev) => !prev)
+
     const healthDotClass = !isOnline
         ? 'bg-amber-500'
         : health.status === 'online'
-          ? 'bg-emerald-500'
-          : 'bg-rose-500'
+            ? 'bg-emerald-500'
+            : 'bg-rose-500'
 
     return (
         <header className="relative overflow-hidden rounded-[2rem] border border-line/90 bg-panel/95 p-5 shadow-card sm:p-7">
@@ -12,7 +33,7 @@ function AppHeader({ health, currentUser, onLogout, isOnline = true }) {
 
             <div className="relative z-10 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap justify-between items-center gap-2">
                         <p className="inline-flex items-center gap-2 rounded-full border border-line bg-paper/80 px-3.5 py-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-muted">
                             <span className={`h-2 w-2 rounded-full ${healthDotClass}`} title={isOnline ? health.text : 'Network offline'} />
                             Receipt Tracker Studio
@@ -31,6 +52,24 @@ function AppHeader({ health, currentUser, onLogout, isOnline = true }) {
                                 Working Offline (Local Mode)
                             </span>
                         ) : null}
+                        <button
+                            type="button"
+                            onClick={toggleTheme}
+                            title={isDark ? 'Switch to Warm Parchment Mode' : 'Switch to Espresso Dark Mode'}
+                            aria-label={isDark ? 'Switch to Warm Parchment Mode' : 'Switch to Espresso Dark Mode'}
+                            className="inline-flex items-center justify-center rounded-full border border-line bg-paper/90 p-1.5 text-ink shadow-sm transition hover:border-primary hover:text-primary active:scale-95"
+                        >
+                            {isDark ? (
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4 text-amber-400">
+                                    <circle cx="12" cy="12" r="4" />
+                                    <path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+                                </svg>
+                            ) : (
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4 text-primary">
+                                    <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                                </svg>
+                            )}
+                        </button>
                     </div>
                     <h1 className="mt-3 font-headline text-3xl leading-[0.98] text-ink sm:text-4xl lg:text-5xl">
                         Your Grocery Ledger, Reimagined

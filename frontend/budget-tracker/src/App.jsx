@@ -278,20 +278,36 @@ function App() {
         void refreshReceipts()
     }, [checkHealth, isAuthorized, refreshReceipts, sortBy])
 
-    const processUpload = useCallback(async (queuedUpload) => {
+    const [duplicatePrompt, setDuplicatePrompt] = useState(null)
+
+    const processUpload = useCallback(async (queuedUpload, force = false) => {
         setActiveUpload({ id: queuedUpload.id, fileName: queuedUpload.file.name })
 
         try {
             const formData = new FormData()
             formData.append('file', queuedUpload.file)
 
-            const response = await fetch(`${apiBaseUrl}/api/receipts/extract`, {
+            const url = force
+                ? `${apiBaseUrl}/api/receipts/extract?force=true`
+                : `${apiBaseUrl}/api/receipts/extract`
+
+            const response = await fetch(url, {
                 method: 'POST',
                 credentials: 'include',
                 body: formData,
             })
 
             const payload = await response.json()
+
+            if (response.status === 409 && payload.is_duplicate) {
+                setDuplicatePrompt({
+                    queuedUpload,
+                    message: payload.error,
+                    store: payload.data?.supermarket_name || 'Store',
+                    total: payload.data?.total || '',
+                })
+                return
+            }
 
             if (!response.ok) {
                 throw new Error(payload?.error || 'Receipt upload failed')
@@ -680,6 +696,44 @@ function App() {
                     ) : null}
                 </div>
             </main>
+
+            {duplicatePrompt ? (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+                    <div className="w-full max-w-md rounded-3xl border border-line bg-panel p-6 shadow-card animate-enter text-center">
+                        <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-amber-500/15 text-amber-600">
+                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-6 w-6">
+                                <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                                <line x1="12" y1="9" x2="12" y2="13" />
+                                <line x1="12" y1="17" x2="12.01" y2="17" />
+                            </svg>
+                        </div>
+                        <h3 className="font-headline text-2xl font-bold text-ink">Duplicate Receipt Detected</h3>
+                        <p className="mt-2 text-sm text-muted">
+                            {duplicatePrompt.message || 'A receipt with matching store, date, and total amount already exists in your ledger.'}
+                        </p>
+                        <div className="mt-6 flex items-center justify-end gap-3">
+                            <button
+                                type="button"
+                                onClick={() => setDuplicatePrompt(null)}
+                                className="w-full rounded-xl border border-line bg-paper px-4 py-2.5 text-xs font-bold text-ink hover:bg-surface"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    const item = duplicatePrompt.queuedUpload
+                                    setDuplicatePrompt(null)
+                                    void processUpload(item, true)
+                                }}
+                                className="w-full rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-[#fff8ee] shadow-lift hover:bg-primary-deep"
+                            >
+                                Save Duplicate Anyway
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            ) : null}
         </div>
     )
 }

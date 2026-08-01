@@ -7,6 +7,8 @@ import { offlineDb } from '../utils/offlineDb'
 const itemsCache = new Map()
 let cachedMonths = null
 
+const ITEMS_PAGE_SIZE = 20
+
 function ItemsPage({ apiBaseUrl }) {
     const [query, setQuery] = useState('')
     const [selectedMonth, setSelectedMonth] = useState('')
@@ -18,6 +20,9 @@ function ItemsPage({ apiBaseUrl }) {
     const [itemsData, setItemsData] = useState(() => cachedEntry?.items || [])
     const [summaryStats, setSummaryStats] = useState(() => cachedEntry?.stats || { totalRecords: 0, totalUnique: 0, totalSpend: 0 })
     const [isLoading, setIsLoading] = useState(!cachedEntry)
+    const [isLoadingMoreItems, setIsLoadingMoreItems] = useState(false)
+    const [hasMoreItems, setHasMoreItems] = useState(false)
+    const [nextItemsOffset, setNextItemsOffset] = useState(0)
     const [error, setError] = useState('')
     const [expandedItemName, setExpandedItemName] = useState(null)
 
@@ -37,9 +42,13 @@ function ItemsPage({ apiBaseUrl }) {
         }
     }, [apiBaseUrl])
 
-    const searchItems = useCallback(async (isSilent = false) => {
+    const searchItems = useCallback(async ({ append = false, offset = 0, isSilent = false } = {}) => {
         if (!isSilent) {
-            setIsLoading(true)
+            if (append) {
+                setIsLoadingMoreItems(true)
+            } else {
+                setIsLoading(true)
+            }
         }
         setError('')
 
@@ -48,6 +57,8 @@ function ItemsPage({ apiBaseUrl }) {
             const trimmed = query.trim()
             if (trimmed) params.set('q', trimmed)
             if (selectedMonth) params.set('month', selectedMonth)
+            params.set('limit', String(ITEMS_PAGE_SIZE))
+            params.set('offset', String(offset))
 
             const response = await fetch(`${apiBaseUrl}/api/items/search?${params.toString()}`, {
                 credentials: 'include',
@@ -64,13 +75,21 @@ function ItemsPage({ apiBaseUrl }) {
                 totalUnique: payload.total_unique_items || 0,
                 totalSpend: payload.total_spend || 0,
             }
+            const resolvedHasMore = Boolean(payload.has_more)
+            const resolvedNextOffset = typeof payload.next_offset === 'number' ? payload.next_offset : offset + nextItems.length
 
-            // Save in cache
-            const key = `${trimmed.toLowerCase()}:${selectedMonth}`
-            itemsCache.set(key, { items: nextItems, stats: nextStats })
+            if (append) {
+                setItemsData((currentValue) => [...currentValue, ...nextItems])
+            } else {
+                // Save initial page in cache
+                const key = `${trimmed.toLowerCase()}:${selectedMonth}`
+                itemsCache.set(key, { items: nextItems, stats: nextStats })
+                setItemsData(nextItems)
+            }
 
-            setItemsData(nextItems)
             setSummaryStats(nextStats)
+            setHasMoreItems(resolvedHasMore)
+            setNextItemsOffset(resolvedNextOffset)
         } catch (err) {
             // Offline fallback: calculate item summary from local IndexedDB receipts
             const localReceipts = await offlineDb.getReceipts()
@@ -133,16 +152,35 @@ function ItemsPage({ apiBaseUrl }) {
                     totalSpend,
                 }
 
-                setItemsData(itemsList)
+                const paginated = itemsList.slice(offset, offset + ITEMS_PAGE_SIZE)
+                if (append) {
+                    setItemsData((prev) => [...prev, ...paginated])
+                } else {
+                    setItemsData(paginated)
+                }
+
                 setSummaryStats(localStats)
+                setHasMoreItems(offset + ITEMS_PAGE_SIZE < itemsList.length)
+                setNextItemsOffset(offset + paginated.length)
                 setError('')
             } else {
                 setError(err.message || 'Unable to fetch item insights')
             }
         } finally {
-            setIsLoading(false)
+            if (append) {
+                setIsLoadingMoreItems(false)
+            } else {
+                setIsLoading(false)
+            }
         }
     }, [apiBaseUrl, query, selectedMonth])
+
+    const loadMoreItems = useCallback(async () => {
+        if (isLoading || isLoadingMoreItems || !hasMoreItems) {
+            return
+        }
+        await searchItems({ append: true, offset: nextItemsOffset, isSilent: false })
+    }, [hasMoreItems, isLoading, isLoadingMoreItems, nextItemsOffset, searchItems])
 
     useEffect(() => {
         void fetchAvailableMonths()
@@ -158,12 +196,12 @@ function ItemsPage({ apiBaseUrl }) {
             setSummaryStats(entry.stats)
             setIsLoading(false)
             // Background refresh without showing skeleton
-            void searchItems(true)
+            void searchItems({ isSilent: true })
             return
         }
 
         const timer = setTimeout(() => {
-            void searchItems(false)
+            void searchItems({ isSilent: false })
         }, 150)
 
         return () => clearTimeout(timer)
@@ -341,6 +379,29 @@ function ItemsPage({ apiBaseUrl }) {
                             </article>
                         )
                     })}
+                </div>
+            ) : null}
+
+            {/* Load More Button */}
+            {hasMoreItems && itemsData.length > 0 ? (
+                <div className="pt-2 text-center">
+                    <button
+                        type="button"
+                        onClick={loadMoreItems}
+                        disabled={isLoadingMoreItems}
+                        className="inline-flex items-center gap-2 rounded-xl border border-line bg-paper px-5 py-3 text-xs font-bold text-ink shadow-sm transition hover:border-primary hover:text-primary active:scale-95 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                        {isLoadingMoreItems ? (
+                            <>
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4 animate-spin text-primary">
+                                    <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+                                </svg>
+                                <span>Loading more items...</span>
+                            </>
+                        ) : (
+                            <span>Load More Items ({itemsData.length} of {summaryStats.totalUnique})</span>
+                        )}
+                    </button>
                 </div>
             ) : null}
         </section>

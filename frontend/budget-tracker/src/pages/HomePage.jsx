@@ -1,7 +1,9 @@
 import { useState } from 'react'
+import ImageCropperModal from '../components/ImageCropperModal'
 
 function HomePage({ handleUpload, file, setFile, activeUpload, queuedUploadCount }) {
     const [isDragging, setIsDragging] = useState(false)
+    const [croppingFile, setCroppingFile] = useState(null)
 
     function handleDragOver(e) {
         e.preventDefault()
@@ -24,9 +26,14 @@ function HomePage({ handleUpload, file, setFile, activeUpload, queuedUploadCount
         if (droppedFiles && droppedFiles.length > 0) {
             const candidate = droppedFiles[0]
             if (['image/png', 'image/jpeg', 'image/webp'].includes(candidate.type)) {
-                setFile(candidate)
+                setCroppingFile(candidate)
             }
         }
+    }
+
+    function handleCropperConfirm(processedFile) {
+        setFile(processedFile)
+        setCroppingFile(null)
     }
 
     return (
@@ -46,11 +53,10 @@ function HomePage({ handleUpload, file, setFile, activeUpload, queuedUploadCount
                         onDragOver={handleDragOver}
                         onDragLeave={handleDragLeave}
                         onDrop={handleDrop}
-                        className={`group flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-12 text-center transition duration-300 ${
-                            isDragging
+                        className={`group flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-12 text-center transition duration-300 ${isDragging
                                 ? 'border-primary bg-primary/10 scale-[1.01]'
                                 : 'border-primary/40 bg-paper hover:-translate-y-0.5 hover:border-primary hover:bg-primary/5'
-                        }`}
+                            }`}
                     >
                         <div className="mb-3 rounded-full border border-line bg-surface p-3 text-primary shadow-sm">
                             <svg
@@ -72,7 +78,7 @@ function HomePage({ handleUpload, file, setFile, activeUpload, queuedUploadCount
                             {file ? file.name : isDragging ? 'Drop receipt image here...' : 'Tap or drag receipt image here'}
                         </span>
                         <span className="mt-2 max-w-md text-xs text-muted">
-                            PNG, JPG, and WEBP supported up to 5 MB. Auto EXIF & portrait orientation alignment enabled.
+                            PNG, JPG, and WEBP supported up to 5 MB.
                         </span>
                         <input
                             type="file"
@@ -80,7 +86,9 @@ function HomePage({ handleUpload, file, setFile, activeUpload, queuedUploadCount
                             className="hidden"
                             onChange={(event) => {
                                 const selectedFile = event.target.files?.[0] || null
-                                setFile(selectedFile)
+                                if (selectedFile) {
+                                    setCroppingFile(selectedFile)
+                                }
                                 event.target.value = ''
                             }}
                         />
@@ -120,6 +128,14 @@ function HomePage({ handleUpload, file, setFile, activeUpload, queuedUploadCount
                     ) : null}
                 </form>
             </article>
+
+            {croppingFile ? (
+                <ImageCropperModal
+                    file={croppingFile}
+                    onConfirm={handleCropperConfirm}
+                    onCancel={() => setCroppingFile(null)}
+                />
+            ) : null}
         </section>
     )
 }
