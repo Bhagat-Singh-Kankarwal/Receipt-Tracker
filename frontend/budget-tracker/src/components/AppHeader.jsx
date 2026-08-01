@@ -94,7 +94,7 @@ function AppHeader({ health, currentUser, onLogout, isOnline = true }) {
                             type="button"
                             onClick={onLogout}
                             title="Log out of account"
-                            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-rose-300/80 bg-rose-50 px-3 py-1.5 text-xs font-bold text-rose-700 shadow-sm transition hover:border-rose-400 hover:bg-rose-100 hover:text-rose-900 active:scale-95"
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-line bg-paper/80 px-3 py-1.5 text-xs font-semibold text-muted shadow-sm transition hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 active:scale-95"
                         >
                             <svg
                                 xmlns="http://www.w3.org/2000/svg"
