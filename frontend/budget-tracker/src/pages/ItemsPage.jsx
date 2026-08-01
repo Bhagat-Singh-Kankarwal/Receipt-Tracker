@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { formatMoney, normalizeCurrency } from '../utils/receiptHelpers'
+import { offlineDb } from '../utils/offlineDb'
+
 
 // In-memory cache across tab switches for instant tab loading
 const itemsCache = new Map()
@@ -70,7 +72,73 @@ function ItemsPage({ apiBaseUrl }) {
             setItemsData(nextItems)
             setSummaryStats(nextStats)
         } catch (err) {
-            setError(err.message || 'Unable to fetch item insights')
+            // Offline fallback: calculate item summary from local IndexedDB receipts
+            const localReceipts = await offlineDb.getReceipts()
+            if (localReceipts && localReceipts.length > 0) {
+                const trimmed = query.trim().toLowerCase()
+                const aggregated = new Map()
+
+                localReceipts.forEach((r) => {
+                    const rDate = r.receipt_date || r.data?.date || r.created_at || ''
+                    const rMonth = rDate.slice(0, 7)
+                    if (selectedMonth && rMonth !== selectedMonth) return
+
+                    const items = r.data?.items || []
+                    items.forEach((it) => {
+                        const itemName = String(it.item || '').trim()
+                        if (!itemName) return
+                        if (trimmed && !itemName.toLowerCase().includes(trimmed)) return
+
+                        const price = parseFloat(it.price) || 0
+                        const store = r.data?.supermarket_name || 'Unknown'
+                        const currency = r.data?.currency || 'EUR'
+
+                        if (!aggregated.has(itemName)) {
+                            aggregated.set(itemName, {
+                                name: itemName,
+                                total_spend: 0,
+                                purchase_count: 0,
+                                stores: new Set(),
+                                currencies: new Set(),
+                                history: [],
+                            })
+                        }
+
+                        const entry = aggregated.get(itemName)
+                        entry.total_spend += price
+                        entry.purchase_count += 1
+                        entry.stores.add(store)
+                        entry.currencies.add(currency)
+                        entry.history.push({
+                            date: rDate,
+                            supermarket_name: store,
+                            price,
+                            currency,
+                        })
+                    })
+                })
+
+                const itemsList = Array.from(aggregated.values()).map((entry) => ({
+                    ...entry,
+                    stores: Array.from(entry.stores),
+                    currencies: Array.from(entry.currencies),
+                })).sort((a, b) => b.total_spend - a.total_spend)
+
+                const totalSpend = itemsList.reduce((acc, curr) => acc + curr.total_spend, 0)
+                const totalRecords = itemsList.reduce((acc, curr) => acc + curr.purchase_count, 0)
+
+                const localStats = {
+                    totalRecords,
+                    totalUnique: itemsList.length,
+                    totalSpend,
+                }
+
+                setItemsData(itemsList)
+                setSummaryStats(localStats)
+                setError('')
+            } else {
+                setError(err.message || 'Unable to fetch item insights')
+            }
         } finally {
             setIsLoading(false)
         }

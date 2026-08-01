@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request, session, g
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
-from groq import Groq
+from groq import Groq, RateLimitError
 from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -545,12 +545,26 @@ def extract_receipt() -> tuple[Any, int]:
     except InvalidImageError as exc:
         db.session.rollback()
         return jsonify({"error": str(exc)}), 400
+    except RateLimitError as exc:
+        db.session.rollback()
+        return jsonify({
+            "error": "Groq rate limit exceeded. Please wait a moment.",
+            "retry_after": 6,
+            "detail": str(exc),
+        }), 429
     except json.JSONDecodeError as exc:
         db.session.rollback()
         return jsonify({"error": "LLM did not return parseable JSON.", "detail": str(exc)}), 502
     except Exception as exc:
         db.session.rollback()
-        return jsonify({"error": "Receipt extraction failed.", "detail": str(exc)}), 500
+        error_msg = str(exc)
+        if "429" in error_msg or "rate limit" in error_msg.lower():
+            return jsonify({
+                "error": "Groq rate limit exceeded. Please wait a moment.",
+                "retry_after": 6,
+                "detail": error_msg,
+            }), 429
+        return jsonify({"error": "Receipt extraction failed.", "detail": error_msg}), 500
 
 
 @app.get("/api/receipts")

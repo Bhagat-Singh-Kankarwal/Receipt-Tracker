@@ -1,5 +1,9 @@
-function AppHeader({ health, currentUser, onLogout }) {
-    const healthDotClass = health.status === 'online' ? 'bg-emerald-500' : 'bg-rose-500'
+function AppHeader({ health, currentUser, onLogout, isOnline = true }) {
+    const healthDotClass = !isOnline
+        ? 'bg-amber-500'
+        : health.status === 'online'
+          ? 'bg-emerald-500'
+          : 'bg-rose-500'
 
     return (
         <header className="relative overflow-hidden rounded-[2rem] border border-line/90 bg-panel/95 p-5 shadow-card sm:p-7">
@@ -8,10 +12,26 @@ function AppHeader({ health, currentUser, onLogout }) {
 
             <div className="relative z-10 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                 <div>
-                    <p className="inline-flex items-center gap-2 rounded-full border border-line bg-paper/80 px-3.5 py-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-muted">
-                        <span className={`h-2 w-2 rounded-full ${healthDotClass}`} title={health.text} />
-                        Receipt Tracker Studio
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <p className="inline-flex items-center gap-2 rounded-full border border-line bg-paper/80 px-3.5 py-1 text-[11px] font-semibold uppercase tracking-[0.18em] text-muted">
+                            <span className={`h-2 w-2 rounded-full ${healthDotClass}`} title={isOnline ? health.text : 'Network offline'} />
+                            Receipt Tracker Studio
+                        </p>
+                        {!isOnline ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-[11px] font-bold text-amber-800 shadow-sm animate-pulse">
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="h-3.5 w-3.5 text-amber-600">
+                                    <line x1="1" y1="1" x2="23" y2="23" />
+                                    <path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55" />
+                                    <path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39" />
+                                    <path d="M10.71 5.05A16 16 0 0 1 22.58 9" />
+                                    <path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88" />
+                                    <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
+                                    <line x1="12" y1="20" x2="12.01" y2="20" />
+                                </svg>
+                                Working Offline (Local Mode)
+                            </span>
+                        ) : null}
+                    </div>
                     <h1 className="mt-3 font-headline text-3xl leading-[0.98] text-ink sm:text-4xl lg:text-5xl">
                         Your Grocery Ledger, Reimagined
                     </h1>

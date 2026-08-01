@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import Chart from 'chart.js/auto'
 import { formatMoney } from '../utils/receiptHelpers'
+import { offlineDb } from '../utils/offlineDb'
+
 
 const CHART_COLORS = ['#9B5E3D', '#C1885F', '#5F6E57', '#B97E4F', '#7C432B', '#8D9D83']
 
@@ -60,12 +62,20 @@ function DashboardPage({ dashboard, apiBaseUrl }) {
                 })
                 if (response.ok) {
                     const data = await response.json()
+                    const items = data.top_items || []
                     if (isActive) {
-                        setTopItems(data.top_items || [])
+                        setTopItems(items)
+                        void offlineDb.saveTopItems(items)
                     }
+                } else {
+                    throw new Error('Failed to fetch online top items')
                 }
             } catch {
-                // Ignore non-critical fetch errors
+                // Offline fallback: load cached top items
+                const cachedItems = await offlineDb.getTopItems()
+                if (isActive && cachedItems && cachedItems.length > 0) {
+                    setTopItems(cachedItems)
+                }
             } finally {
                 if (isActive) {
                     setIsLoadingTopItems(false)

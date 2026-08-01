@@ -7,6 +7,9 @@ import {
     parseAmount,
     receiptNarrative,
 } from '../utils/receiptHelpers'
+import { offlineDb } from '../utils/offlineDb'
+import { toast } from 'sonner'
+
 
 function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
     const [imageUrl, setImageUrl] = useState('')
@@ -199,7 +202,35 @@ function ReceiptsPage({
 
             cancelEditing()
         } catch (requestError) {
-            setEditError(requestError.message || 'Unable to save receipt edits')
+            // Offline fallback: enqueue edit action and update local state
+            const targetReceipt = receipts.find((r) => r.id === receiptId)
+            if (targetReceipt) {
+                const total = normalizedItems.reduce((acc, curr) => acc + (parseFloat(curr.price) || 0), 0)
+                const updatedReceipt = {
+                    ...targetReceipt,
+                    data: {
+                        ...(targetReceipt.data || {}),
+                        supermarket_name: normalizedSupermarketName,
+                        items: normalizedItems,
+                        total: String(total),
+                    },
+                }
+                await offlineDb.enqueueAction({
+                    type: 'PATCH_RECEIPT',
+                    payload: {
+                        receiptId,
+                        data: {
+                            supermarket_name: normalizedSupermarketName,
+                            items: normalizedItems,
+                        },
+                    },
+                })
+                onReceiptUpdated(updatedReceipt)
+                cancelEditing()
+                toast.info('Saved edits locally. Will sync when online.')
+            } else {
+                setEditError(requestError.message || 'Unable to save receipt edits')
+            }
         } finally {
             setIsSavingEdit(false)
         }
@@ -235,8 +266,16 @@ function ReceiptsPage({
 
             onReceiptDeleted(receipt.id)
         } catch (requestError) {
-            setDeleteError(requestError.message || 'Unable to delete receipt')
-            setDeleteErrorReceiptId(receipt.id)
+            // Offline fallback: enqueue delete action and update local state
+            await offlineDb.enqueueAction({
+                type: 'DELETE_RECEIPT',
+                payload: { receiptId: receipt.id },
+            })
+            if (editingReceiptId === receipt.id) {
+                cancelEditing()
+            }
+            onReceiptDeleted(receipt.id)
+            toast.info('Deleted receipt locally. Will sync when online.')
         } finally {
             setDeletingReceiptId(null)
         }

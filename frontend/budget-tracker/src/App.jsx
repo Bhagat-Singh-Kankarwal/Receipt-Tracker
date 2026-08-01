@@ -7,7 +7,11 @@ import HomePage from './pages/HomePage'
 import ItemsPage from './pages/ItemsPage'
 import ReceiptsPage from './pages/ReceiptsPage'
 import { cleanBaseUrl, monthLabel, normalizeCurrency, parseAmount, parseReceiptDate } from './utils/receiptHelpers'
+import { useOnlineStatus } from './utils/useOnlineStatus'
+import { offlineDb } from './utils/offlineDb'
+import { flushSyncQueue } from './utils/syncQueue'
 import { Toaster, toast } from 'sonner'
+
 
 const DEFAULT_BASE_URL =
     import.meta.env.VITE_API_BASE_URL ||
@@ -15,6 +19,7 @@ const DEFAULT_BASE_URL =
 const RECEIPT_PAGE_SIZE = 20
 
 function App() {
+    const isOnline = useOnlineStatus()
     const [health, setHealth] = useState({ status: 'idle', text: 'Not checked yet' })
     const [isAuthenticating, setIsAuthenticating] = useState(false)
     const [authError, setAuthError] = useState('')
@@ -58,6 +63,9 @@ function App() {
                         setIsAuthorized(true)
                         setCurrentUser(meData.user || null)
                         setAuthError('')
+                        if (meData.user) {
+                            void offlineDb.saveAuthSession(meData.user)
+                        }
                         return
                     }
                 }
@@ -67,6 +75,15 @@ function App() {
                     setCurrentUser(null)
                 }
             } catch {
+                // Offline fallback: try reading cached user session from IndexedDB/LocalStorage
+                const cachedUser = await offlineDb.getAuthSession()
+                if (cachedUser && isActive) {
+                    setIsAuthorized(true)
+                    setCurrentUser(cachedUser)
+                    setAuthError('')
+                    toast.info('Restored cached offline session.')
+                    return
+                }
                 if (isActive) {
                     setIsAuthorized(false)
                     setCurrentUser(null)
@@ -185,10 +202,13 @@ function App() {
                 setReceipts((currentValue) => {
                     const existingIds = new Set(currentValue.map((entry) => entry.id))
                     const uniqueNewReceipts = nextReceipts.filter((entry) => !existingIds.has(entry.id))
-                    return [...currentValue, ...uniqueNewReceipts]
+                    const updated = [...currentValue, ...uniqueNewReceipts]
+                    void offlineDb.saveReceipts(updated)
+                    return updated
                 })
             } else {
                 setReceipts(nextReceipts)
+                void offlineDb.saveReceipts(nextReceipts)
                 setSelectedReceiptId((currentValue) => {
                     if (currentValue && nextReceipts.some((entry) => entry.id === currentValue)) {
                         return currentValue
@@ -200,7 +220,14 @@ function App() {
             setHasMoreReceipts(resolvedHasMore)
             setNextReceiptsOffset(resolvedNextOffset)
         } catch (requestError) {
-            setError(requestError.message || 'Unable to load receipts')
+            // Offline fallback: load cached receipts from IndexedDB/LocalStorage
+            const cached = await offlineDb.getReceipts()
+            if (cached && cached.length > 0) {
+                setReceipts(cached)
+                setError('')
+            } else {
+                setError(requestError.message || 'Unable to load receipts')
+            }
         } finally {
             if (append) {
                 setIsLoadingMoreReceipts(false)
@@ -222,7 +249,7 @@ function App() {
         await loadReceipts({ append: true, offset: nextReceiptsOffset })
     }, [hasMoreReceipts, isLoadingMoreReceipts, isLoadingReceipts, loadReceipts, nextReceiptsOffset])
 
-    const handleReceiptUpdated = useCallback((updatedReceipt) => {
+    const handleReceiptUpdated = useCallback(async (updatedReceipt) => {
         if (!updatedReceipt?.id) {
             return
         }
@@ -230,15 +257,17 @@ function App() {
         setReceipts((currentValue) =>
             currentValue.map((entry) => (entry.id === updatedReceipt.id ? updatedReceipt : entry)),
         )
+        await offlineDb.saveSingleReceipt(updatedReceipt)
     }, [])
 
-    const handleReceiptDeleted = useCallback((deletedReceiptId) => {
+    const handleReceiptDeleted = useCallback(async (deletedReceiptId) => {
         if (!deletedReceiptId) {
             return
         }
 
         setReceipts((currentValue) => currentValue.filter((entry) => entry.id !== deletedReceiptId))
         setSelectedReceiptId((currentValue) => (currentValue === deletedReceiptId ? null : currentValue))
+        await offlineDb.deleteSingleReceipt(deletedReceiptId)
     }, [])
 
     useEffect(() => {
@@ -278,15 +307,32 @@ function App() {
 
             await refreshReceipts()
         } catch (requestError) {
-            const message = requestError.message || `Upload failed for ${queuedUpload.file.name}`
-            setError(message)
-            toast.error(message, {
-                style: {
-                    background: '#FFF1F2',
-                    color: '#881337',
-                    border: '1px solid #FDA4AF',
-                },
-            })
+            // Check if network error and queue offline
+            if (!navigator.onLine || requestError.message === 'Failed to fetch') {
+                const reader = new FileReader()
+                reader.readAsDataURL(queuedUpload.file)
+                reader.onload = async () => {
+                    await offlineDb.enqueueAction({
+                        type: 'UPLOAD_RECEIPT',
+                        payload: {
+                            fileName: queuedUpload.file.name,
+                            fileType: queuedUpload.file.type,
+                            fileData: reader.result,
+                        },
+                    })
+                    toast.info(`Connection lost. Saved "${queuedUpload.file.name}" to offline queue.`)
+                }
+            } else {
+                const message = requestError.message || `Upload failed for ${queuedUpload.file.name}`
+                setError(message)
+                toast.error(message, {
+                    style: {
+                        background: '#FFF1F2',
+                        color: '#881337',
+                        border: '1px solid #FDA4AF',
+                    },
+                })
+            }
         } finally {
             setActiveUpload(null)
         }
@@ -323,6 +369,26 @@ function App() {
         }
 
         setError('')
+
+        if (!isOnline) {
+            const selectedFile = file
+            const reader = new FileReader()
+            reader.readAsDataURL(selectedFile)
+            reader.onload = async () => {
+                await offlineDb.enqueueAction({
+                    type: 'UPLOAD_RECEIPT',
+                    payload: {
+                        fileName: selectedFile.name,
+                        fileType: selectedFile.type,
+                        fileData: reader.result,
+                    },
+                })
+                toast.info(`Working offline: Saved "${selectedFile.name}" to sync queue!`)
+            }
+            setFile(null)
+            return
+        }
+
         const queuedUpload = {
             id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`,
             file,
@@ -359,6 +425,9 @@ function App() {
 
             setIsAuthorized(true)
             setCurrentUser(payload.user)
+            if (payload.user) {
+                void offlineDb.saveAuthSession(payload.user)
+            }
             toast.success('Account created successfully!')
         } catch (err) {
             setAuthError(err.message || 'Registration failed')
@@ -387,6 +456,9 @@ function App() {
 
             setIsAuthorized(true)
             setCurrentUser(payload.user)
+            if (payload.user) {
+                void offlineDb.saveAuthSession(payload.user)
+            }
             toast.success('Welcome back!')
         } catch (err) {
             setAuthError(err.message || 'Login failed')
@@ -404,9 +476,18 @@ function App() {
         } catch {
             // ignore
         }
+        await offlineDb.clearAuthSession()
         setIsAuthorized(false)
         setCurrentUser(null)
     }
+
+    useEffect(() => {
+        if (isOnline && isAuthorized) {
+            void flushSyncQueue(apiBaseUrl).then(() => {
+                void refreshReceipts()
+            })
+        }
+    }, [apiBaseUrl, isAuthorized, isOnline, refreshReceipts])
 
     if (isRestoringSession) {
         return (
@@ -534,7 +615,7 @@ function App() {
                 <div className="pointer-events-none absolute -right-20 top-[28rem] h-72 w-72 rounded-full bg-accent/10 blur-3xl" />
 
                 <div className="relative mx-auto max-w-6xl px-4 pb-20 pt-8 sm:px-6 lg:px-8">
-                    <AppHeader health={health} currentUser={currentUser} onLogout={handleLogout} />
+                    <AppHeader health={health} currentUser={currentUser} onLogout={handleLogout} isOnline={isOnline} />
 
                     <Navbar />
 
