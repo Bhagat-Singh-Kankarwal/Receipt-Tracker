@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2D1F18" />
+      <stop offset="50%" stop-color="#181310" />
+      <stop offset="100%" stop-color="#0E0B09" />
+    </linearGradient>
+    <linearGradient id="primaryGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E29578" />
+      <stop offset="100%" stop-color="#BF6A4C" />
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#83C5BE" />
+      <stop offset="100%" stop-color="#006D77" />
+    </linearGradient>
+  </defs>
+  <!-- Background Card -->
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
+  
+  <!-- Outer Glow Ring -->
+  <rect x="24" y="24" width="464" height="464" rx="88" fill="none" stroke="url(#primaryGrad)" stroke-width="4" stroke-opacity="0.25" />
+
+  <!-- Receipt Graphic -->
+  <g transform="translate(116, 86)">
+    <!-- Shadow -->
+    <path d="M 20 20 L 260 20 L 260 320 L 240 305 L 220 320 L 200 305 L 180 320 L 160 305 L 140 320 L 120 305 L 100 320 L 80 305 L 60 320 L 40 305 L 20 320 Z" fill="#000" opacity="0.35" transform="translate(8, 12)" />
+    
+    <!-- Receipt Body -->
+    <path d="M 20 20 L 260 20 L 260 320 L 240 305 L 220 320 L 200 305 L 180 320 L 160 305 L 140 320 L 120 305 L 100 320 L 80 305 L 60 320 L 40 305 L 20 320 Z" fill="#FFF8EE" />
+    
+    <!-- Receipt Header Lines -->
+    <rect x="60" y="60" width="160" height="16" rx="8" fill="url(#primaryGrad)" />
+    <rect x="90" y="90" width="100" height="10" rx="5" fill="#A89F91" />
+    
+    <!-- Dotted Divider -->
+    <line x1="50" y1="120" x2="230" y2="120" stroke="#CBD5E1" stroke-width="3" stroke-dasharray="8 6" />
+    
+    <!-- Item lines -->
+    <rect x="50" y="145" width="90" height="10" rx="5" fill="#64748B" />
+    <rect x="180" y="145" width="50" height="10" rx="5" fill="#64748B" />
+    
+    <rect x="50" y="170" width="110" height="10" rx="5" fill="#64748B" />
+    <rect x="180" y="170" width="50" height="10" rx="5" fill="#64748B" />
+    
+    <rect x="50" y="195" width="75" height="10" rx="5" fill="#64748B" />
+    <rect x="180" y="195" width="50" height="10" rx="5" fill="#64748B" />
+
+    <!-- Total Divider -->
+    <line x1="50" y1="225" x2="230" y2="225" stroke="#BF6A4C" stroke-width="3" />
+
+    <!-- Total Highlight -->
+    <rect x="50" y="245" width="60" height="14" rx="7" fill="#1E293B" />
+    <rect x="160" y="243" width="70" height="18" rx="9" fill="url(#primaryGrad)" />
+  </g>
+
+  <!-- Sparkle Accent badge -->
+  <circle cx="370" cy="370" r="54" fill="url(#accentGrad)" />
+  <path d="M 370 340 L 376 364 L 400 370 L 376 376 L 370 400 L 364 376 L 340 370 L 364 364 Z" fill="#FFF" />
+</svg>

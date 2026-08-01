@@ -4,6 +4,8 @@ const STATIC_ASSETS = [
     '/',
     '/index.html',
     '/favicon.ico',
+    '/manifest.json',
+    '/icon.svg',
 ]
 
 self.addEventListener('install', (event) => {
