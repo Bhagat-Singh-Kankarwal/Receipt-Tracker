@@ -3,12 +3,13 @@ import json
 import math
 import os
 import re
+import uuid
 from io import BytesIO
 from datetime import datetime, date, timezone
 from typing import Any
 
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, request, session, g
+from flask import Flask, Response, jsonify, request, session, g, send_from_directory
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
 from groq import Groq, RateLimitError
@@ -45,6 +46,8 @@ app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///receipt_tracker.db"
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 app.config["SESSION_COOKIE_SAMESITE"] = "None"
 app.config["SESSION_COOKIE_SECURE"] = True
+
+UPLOAD_FOLDER = os.path.join(app.instance_path, "uploads")
 
 if ALLOWED_ORIGIN:
     CORS(
@@ -96,7 +99,7 @@ class Receipt(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
     filename = db.Column(db.String(255), nullable=False)
     mime_type = db.Column(db.String(100), nullable=False)
-    image_blob = db.Column(db.LargeBinary, nullable=False)
+    image_path = db.Column(db.String(512), nullable=False)
     extracted_json = db.Column(db.Text, nullable=False)
     model_name = db.Column(db.String(120), nullable=False)
     receipt_date = db.Column(db.Date, nullable=True, index=True)
@@ -121,6 +124,7 @@ class Receipt(db.Model):
             "user_id": self.user_id,
             "filename": self.filename,
             "mime_type": self.mime_type,
+            "image_url": f"/api/receipts/{self.id}/image",
             "model": self.model_name,
             "receipt_date": self.receipt_date.isoformat() if self.receipt_date else None,
             "created_at": self.created_at.isoformat(),
@@ -157,6 +161,7 @@ class ReceiptItem(db.Model):
 
 with app.app_context():
     os.makedirs(app.instance_path, exist_ok=True)
+    os.makedirs(UPLOAD_FOLDER, exist_ok=True)
     db.create_all()
 
 
@@ -547,11 +552,16 @@ def extract_receipt() -> tuple[Any, int]:
                     except Exception:
                         continue
 
+        disk_filename = f"user_{user.id}_{int(datetime.now(timezone.utc).timestamp())}_{uuid.uuid4().hex[:8]}.jpg"
+        filepath = os.path.join(UPLOAD_FOLDER, disk_filename)
+        with open(filepath, "wb") as f:
+            f.write(compressed_image_bytes)
+
         receipt = Receipt()
         receipt.user_id = user.id
         receipt.filename = normalize_filename_to_jpg(uploaded_file.filename)
         receipt.mime_type = compressed_mime_type
-        receipt.image_blob = compressed_image_bytes
+        receipt.image_path = disk_filename
         receipt.extracted_json = json.dumps(extracted, ensure_ascii=False)
         receipt.model_name = os.getenv("GROQ_MODEL", DEFAULT_MODEL)
 
@@ -734,6 +744,14 @@ def delete_receipt(receipt_id: int) -> tuple[Any, int]:
     if not receipt:
         return jsonify({"error": "Receipt not found."}), 404
 
+    if receipt.image_path:
+        file_path = os.path.join(UPLOAD_FOLDER, receipt.image_path)
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+
     db.session.delete(receipt)
     db.session.commit()
 
@@ -744,12 +762,13 @@ def delete_receipt(receipt_id: int) -> tuple[Any, int]:
 def get_receipt_image(receipt_id: int) -> Response | tuple[Any, int]:
     user = g.current_user
     receipt = Receipt.query.filter_by(id=receipt_id, user_id=user.id).first()
-    if not receipt:
+    if not receipt or not receipt.image_path:
         return jsonify({"error": "Receipt not found."}), 404
 
-    response = Response(receipt.image_blob, mimetype=receipt.mime_type)
-    response.headers["Content-Disposition"] = f'inline; filename="{receipt.filename}"'
-    return response
+    if not os.path.exists(os.path.join(UPLOAD_FOLDER, receipt.image_path)):
+        return jsonify({"error": "Image file missing on server."}), 404
+
+    return send_from_directory(UPLOAD_FOLDER, receipt.image_path, mimetype=receipt.mime_type)
 
 
 # Scalable Items Search & Analytics Endpoints
