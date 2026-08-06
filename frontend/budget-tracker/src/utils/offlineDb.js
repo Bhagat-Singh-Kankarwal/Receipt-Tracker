@@ -1,12 +1,13 @@
 // Local database layer for Offline-First capability using IndexedDB with localStorage fallback
 
 const DB_NAME = 'ReceiptTrackerOfflineDB'
-const DB_VERSION = 1
+const DB_VERSION = 2
 const STORES = {
     AUTH: 'auth_session',
     RECEIPTS: 'cached_receipts',
     TOP_ITEMS: 'top_items_cache',
     SYNC_QUEUE: 'pending_sync_actions',
+    IMAGES: 'cached_receipt_images',
 }
 
 function openDB() {
@@ -31,6 +32,9 @@ function openDB() {
             }
             if (!db.objectStoreNames.contains(STORES.SYNC_QUEUE)) {
                 db.createObjectStore(STORES.SYNC_QUEUE, { keyPath: 'id', autoIncrement: true })
+            }
+            if (!db.objectStoreNames.contains(STORES.IMAGES)) {
+                db.createObjectStore(STORES.IMAGES, { keyPath: 'id' })
             }
         }
 
@@ -302,6 +306,52 @@ export const offlineDb = {
             localStorage.removeItem(LOCAL_STORAGE_KEYS.SYNC_QUEUE)
         } catch (e) {
             console.error('Failed to clear pending actions', e)
+        }
+    },
+
+    // --- RECEIPT IMAGES CACHING ---
+    async saveReceiptImage(receiptId, blob) {
+        if (!receiptId || !blob) return
+        try {
+            const db = await openDB()
+            if (db) {
+                const tx = db.transaction(STORES.IMAGES, 'readwrite')
+                tx.objectStore(STORES.IMAGES).put({ id: receiptId, blob, timestamp: Date.now() })
+            }
+        } catch (e) {
+            console.error('Failed to save receipt image offline', e)
+        }
+    },
+
+    async getReceiptImage(receiptId) {
+        if (!receiptId) return null
+        try {
+            const db = await openDB()
+            if (db) {
+                const tx = db.transaction(STORES.IMAGES, 'readonly')
+                const req = tx.objectStore(STORES.IMAGES).get(receiptId)
+                const res = await new Promise((resolve) => {
+                    req.onsuccess = () => resolve(req.result)
+                    req.onerror = () => resolve(null)
+                })
+                if (res?.blob) return res.blob
+            }
+        } catch (e) {
+            console.error('Failed to get offline receipt image', e)
+        }
+        return null
+    },
+
+    async deleteReceiptImage(receiptId) {
+        if (!receiptId) return
+        try {
+            const db = await openDB()
+            if (db) {
+                const tx = db.transaction(STORES.IMAGES, 'readwrite')
+                tx.objectStore(STORES.IMAGES).delete(receiptId)
+            }
+        } catch (e) {
+            console.error('Failed to delete offline receipt image', e)
         }
     },
 }

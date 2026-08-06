@@ -31,6 +31,46 @@ function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
             }
             setImageUrl('')
 
+            // 1. Try loading cached image Blob from local IndexedDB first
+            try {
+                const cachedBlob = await offlineDb.getReceiptImage(receipt.id)
+                if (cachedBlob && isActive) {
+                    const cachedObjectUrl = URL.createObjectURL(cachedBlob)
+                    objectUrlRef.current = cachedObjectUrl
+                    setImageUrl(cachedObjectUrl)
+                    setIsLoadingImage(false)
+
+                    // If online, silently refresh cache in background
+                    if (navigator.onLine) {
+                        try {
+                            const res = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}/image`, {
+                                credentials: 'include',
+                                signal: abortController.signal,
+                            })
+                            if (res.ok) {
+                                const newBlob = await res.blob()
+                                void offlineDb.saveReceiptImage(receipt.id, newBlob)
+                            }
+                        } catch {
+                            // Non-critical background refresh catch
+                        }
+                    }
+                    return
+                }
+            } catch {
+                // Ignore local cache read error and fall through
+            }
+
+            // 2. Not cached locally — check online status before attempting fetch
+            if (!navigator.onLine) {
+                if (isActive) {
+                    setImageError('Receipt image not cached for offline access.')
+                    setIsLoadingImage(false)
+                }
+                return
+            }
+
+            // 3. Online & not cached — fetch from network
             try {
                 const response = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}/image`, {
                     credentials: 'include',
@@ -48,6 +88,9 @@ function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
                 if (!isActive) {
                     return
                 }
+
+                // Save to local IndexedDB store for future offline viewing
+                void offlineDb.saveReceiptImage(receipt.id, imageBlob)
 
                 const nextObjectUrl = URL.createObjectURL(imageBlob)
                 objectUrlRef.current = nextObjectUrl
@@ -264,6 +307,7 @@ function ReceiptsPage({
                 cancelEditing()
             }
 
+            void offlineDb.deleteReceiptImage(receipt.id)
             onReceiptDeleted(receipt.id)
         } catch (requestError) {
             // Offline fallback: enqueue delete action and update local state
@@ -274,12 +318,38 @@ function ReceiptsPage({
             if (editingReceiptId === receipt.id) {
                 cancelEditing()
             }
+            void offlineDb.deleteReceiptImage(receipt.id)
             onReceiptDeleted(receipt.id)
             toast.info('Deleted receipt locally. Will sync when online.')
         } finally {
             setDeletingReceiptId(null)
         }
     }
+
+    // Background image pre-caching for top receipts when online
+    useEffect(() => {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) return
+        if (!Array.isArray(receipts) || receipts.length === 0) return
+
+        const topReceipts = receipts.slice(0, 5)
+        topReceipts.forEach(async (r) => {
+            if (!r || !r.id) return
+            try {
+                const existing = await offlineDb.getReceiptImage(r.id)
+                if (!existing) {
+                    const response = await fetch(`${apiBaseUrl}/api/receipts/${r.id}/image`, {
+                        credentials: 'include',
+                    })
+                    if (response.ok) {
+                        const blob = await response.blob()
+                        void offlineDb.saveReceiptImage(r.id, blob)
+                    }
+                }
+            } catch {
+                // Non-critical background prefetch catch
+            }
+        })
+    }, [apiBaseUrl, receipts])
 
     return (
         <section className="mt-6 space-y-5">
