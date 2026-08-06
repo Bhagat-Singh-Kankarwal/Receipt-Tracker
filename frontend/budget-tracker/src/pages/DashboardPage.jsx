@@ -57,6 +57,7 @@ function DashboardPage({ dashboard, apiBaseUrl }) {
 
         async function fetchTopItems() {
             try {
+                if (!navigator.onLine) throw new Error('offline')
                 const response = await fetch(`${apiBaseUrl}/api/dashboard/top-items`, {
                     credentials: 'include',
                 })

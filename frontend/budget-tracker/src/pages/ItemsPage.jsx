@@ -28,12 +28,31 @@ function ItemsPage({ apiBaseUrl }) {
 
     const fetchAvailableMonths = useCallback(async () => {
         try {
+            if (!navigator.onLine) throw new Error('offline')
             const response = await fetch(`${apiBaseUrl}/api/items/months`, {
                 credentials: 'include',
             })
             if (response.ok) {
                 const data = await response.json()
                 const months = data.months || []
+                cachedMonths = months
+                setAvailableMonths(months)
+                return
+            }
+        } catch {
+            // fall through to offline fallback
+        }
+        // Offline fallback: compute months from locally-cached receipts
+        try {
+            const localReceipts = await offlineDb.getReceipts()
+            if (localReceipts && localReceipts.length > 0) {
+                const monthsSet = new Set()
+                localReceipts.forEach((r) => {
+                    const d = r.receipt_date || r.data?.date || r.created_at || ''
+                    const m = String(d).slice(0, 7)
+                    if (/^\d{4}-\d{2}$/.test(m)) monthsSet.add(m)
+                })
+                const months = Array.from(monthsSet).sort().reverse()
                 cachedMonths = months
                 setAvailableMonths(months)
             }
@@ -53,6 +72,7 @@ function ItemsPage({ apiBaseUrl }) {
         setError('')
 
         try {
+            if (!navigator.onLine) throw new Error('offline')
             const params = new URLSearchParams()
             const trimmed = query.trim()
             if (trimmed) params.set('q', trimmed)
@@ -91,60 +111,79 @@ function ItemsPage({ apiBaseUrl }) {
             setHasMoreItems(resolvedHasMore)
             setNextItemsOffset(resolvedNextOffset)
         } catch (err) {
-            // Offline fallback: calculate item summary from local IndexedDB receipts
+            // Offline fallback: aggregate item summary from locally-cached receipts
             const localReceipts = await offlineDb.getReceipts()
             if (localReceipts && localReceipts.length > 0) {
                 const trimmed = query.trim().toLowerCase()
+                // Map keyed by item name; values match the API item shape
                 const aggregated = new Map()
 
                 localReceipts.forEach((r) => {
                     const rDate = r.receipt_date || r.data?.date || r.created_at || ''
-                    const rMonth = rDate.slice(0, 7)
+                    const rMonth = String(rDate).slice(0, 7)
                     if (selectedMonth && rMonth !== selectedMonth) return
 
                     const items = r.data?.items || []
+                    const store = r.data?.supermarket_name || 'Unknown'
+                    const currency = r.data?.currency || 'EUR'
+
                     items.forEach((it) => {
                         const itemName = String(it.item || '').trim()
                         if (!itemName) return
                         if (trimmed && !itemName.toLowerCase().includes(trimmed)) return
 
-                        const price = parseFloat(it.price) || 0
-                        const store = r.data?.supermarket_name || 'Unknown'
-                        const currency = r.data?.currency || 'EUR'
+                        // Parse price — it's stored as a raw string by the LLM
+                        const rawPrice = String(it.price || '')
+                        const priceNum = parseFloat(rawPrice.replace(/[^\d.,-]/g, '').replace(',', '.')) || null
 
                         if (!aggregated.has(itemName)) {
                             aggregated.set(itemName, {
-                                name: itemName,
-                                total_spend: 0,
-                                purchase_count: 0,
-                                stores: new Set(),
-                                currencies: new Set(),
-                                history: [],
+                                item_name: itemName,
+                                count: 0,
+                                total_spent: 0,
+                                currency,
+                                prices: [],
+                                instances: [],
                             })
                         }
 
                         const entry = aggregated.get(itemName)
-                        entry.total_spend += price
-                        entry.purchase_count += 1
-                        entry.stores.add(store)
-                        entry.currencies.add(currency)
-                        entry.history.push({
-                            date: rDate,
-                            supermarket_name: store,
-                            price,
+                        entry.count += 1
+                        if (priceNum !== null) {
+                            entry.total_spent += priceNum
+                            entry.prices.push(priceNum)
+                        }
+                        entry.instances.push({
+                            id: `local-${r.id}-${entry.count}`,
+                            receipt_id: r.id,
+                            supermarket: store,
                             currency,
+                            price_raw: it.price || null,
+                            price_amount: priceNum,
+                            date: String(rDate).slice(0, 10) || null,
                         })
                     })
                 })
 
-                const itemsList = Array.from(aggregated.values()).map((entry) => ({
-                    ...entry,
-                    stores: Array.from(entry.stores),
-                    currencies: Array.from(entry.currencies),
-                })).sort((a, b) => b.total_spend - a.total_spend)
+                // Produce API-shaped output sorted by total_spent desc
+                const itemsList = Array.from(aggregated.values())
+                    .map((entry) => {
+                        const prices = entry.prices
+                        return {
+                            item_name: entry.item_name,
+                            count: entry.count,
+                            total_spent: Math.round(entry.total_spent * 100) / 100,
+                            currency: entry.currency,
+                            min_price: prices.length ? Math.min(...prices) : null,
+                            max_price: prices.length ? Math.max(...prices) : null,
+                            avg_price: prices.length ? Math.round((entry.total_spent / prices.length) * 100) / 100 : null,
+                            instances: entry.instances,
+                        }
+                    })
+                    .sort((a, b) => b.total_spent - a.total_spent)
 
-                const totalSpend = itemsList.reduce((acc, curr) => acc + curr.total_spend, 0)
-                const totalRecords = itemsList.reduce((acc, curr) => acc + curr.purchase_count, 0)
+                const totalSpend = itemsList.reduce((acc, curr) => acc + curr.total_spent, 0)
+                const totalRecords = itemsList.reduce((acc, curr) => acc + curr.count, 0)
 
                 const localStats = {
                     totalRecords,

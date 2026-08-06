@@ -161,6 +161,7 @@ function App() {
 
     const checkHealth = useCallback(async () => {
         try {
+            if (!navigator.onLine) throw new Error('offline')
             const response = await fetch(`${apiBaseUrl}/health`)
             const payload = await response.json()
 
@@ -183,6 +184,7 @@ function App() {
         }
 
         try {
+            if (!navigator.onLine) throw new Error('offline')
             const response = await fetch(
                 `${apiBaseUrl}/api/receipts?limit=${RECEIPT_PAGE_SIZE}&offset=${offset}&sort=${sortBy}`,
                 { credentials: 'include' },
