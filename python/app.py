@@ -30,6 +30,7 @@ PROMPT = (
     '"total": string|null, '
     '"date": string|null'
     "}. Extract the supermarket name, currency, items with prices, total, and date from this receipt image. "
+    "IMPORTANT: Omit any leading article numbers, PLU codes, or numerical product IDs that appear before the item name. For example, for '740676 Chips Orient./Pep.', extract item as 'Chips Orient./Pep.'. "
     "Return only JSON."
 )
 
