@@ -220,6 +220,24 @@ function ReceiptsPage({
             }))
             .filter((entry) => entry.item || entry.price)
 
+        // console.group(`[Receipt Tracker] Calculating Receipt Total (Receipt ID: ${receiptId})`)
+        // console.log('Raw Draft Items:', draftItems)
+        // console.log('Normalized Items:', normalizedItems)
+
+        const computedTotalAmount = normalizedItems.reduce((acc, curr, index) => {
+            const val = parseAmount(curr.price)
+            const numericVal = Number.isFinite(val) ? val : 0
+            const newAcc = acc + numericVal
+            console.log(
+                `Item #${index + 1}: "${curr.item}" | Raw price: "${curr.price}" => Parsed numeric: ${val} (used: ${numericVal}) | Running total: ${newAcc.toFixed(2)}`,
+            )
+            return newAcc
+        }, 0)
+
+        const computedTotalStr = computedTotalAmount.toFixed(2)
+        // console.log(`Final Calculated Total Amount: ${computedTotalAmount} => String: "${computedTotalStr}"`)
+        // console.groupEnd()
+
         try {
             if (!navigator.onLine) throw new Error('offline')
 
@@ -231,6 +249,7 @@ function ReceiptsPage({
                 body: JSON.stringify({
                     supermarket_name: normalizedSupermarketName,
                     items: normalizedItems,
+                    total: computedTotalStr,
                 }),
             })
 
@@ -248,14 +267,13 @@ function ReceiptsPage({
             // Offline fallback: enqueue edit action and update local state
             const targetReceipt = receipts.find((r) => r.id === receiptId)
             if (targetReceipt) {
-                const total = normalizedItems.reduce((acc, curr) => acc + (parseFloat(curr.price) || 0), 0)
                 const updatedReceipt = {
                     ...targetReceipt,
                     data: {
                         ...(targetReceipt.data || {}),
                         supermarket_name: normalizedSupermarketName,
                         items: normalizedItems,
-                        total: String(total),
+                        total: computedTotalStr,
                     },
                 }
                 await offlineDb.enqueueAction({
@@ -265,6 +283,7 @@ function ReceiptsPage({
                         data: {
                             supermarket_name: normalizedSupermarketName,
                             items: normalizedItems,
+                            total: computedTotalStr,
                         },
                     },
                 })
@@ -615,13 +634,27 @@ function ReceiptsPage({
                                                         </div>
                                                     ))}
 
-                                                    <button
-                                                        type="button"
-                                                        onClick={addDraftItem}
-                                                        className="rounded-lg border border-dashed border-line bg-surface px-3 py-2 text-xs font-semibold text-ink transition hover:border-primary/45 hover:bg-primary/10"
-                                                    >
-                                                        + Add entry
-                                                    </button>
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <button
+                                                            type="button"
+                                                            onClick={addDraftItem}
+                                                            className="rounded-lg border border-dashed border-line bg-surface px-3 py-2 text-xs font-semibold text-ink transition hover:border-primary/45 hover:bg-primary/10"
+                                                        >
+                                                            + Add entry
+                                                        </button>
+                                                        <div className="flex items-center gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-1.5 text-xs">
+                                                            <span className="font-medium text-muted">New Total:</span>
+                                                            <span className="font-bold text-ink">
+                                                                {formatMoney(
+                                                                    draftItems.reduce((acc, curr) => {
+                                                                        const val = parseAmount(curr.price)
+                                                                        return acc + (Number.isFinite(val) ? val : 0)
+                                                                    }, 0),
+                                                                    normalizeCurrency(receipt.data?.currency),
+                                                                )}
+                                                            </span>
+                                                        </div>
+                                                    </div>
 
                                                     {editError ? (
                                                         <p className="text-xs font-semibold text-rose-700">{editError}</p>
