@@ -9,7 +9,9 @@ import ReceiptsPage from './pages/ReceiptsPage'
 import { cleanBaseUrl, monthLabel, normalizeCurrency, parseAmount, parseReceiptDate } from './utils/receiptHelpers'
 import { useOnlineStatus } from './utils/useOnlineStatus'
 import { offlineDb } from './utils/offlineDb'
-import { flushSyncQueue } from './utils/syncQueue'
+import { flushSyncQueue, subscribeToSyncQueue } from './utils/syncQueue'
+import SyncQueueModal from './components/SyncQueueModal'
+import SyncQueueWidget from './components/SyncQueueWidget'
 import { Toaster, toast } from 'sonner'
 
 
@@ -36,6 +38,9 @@ function App() {
     const [uploadQueue, setUploadQueue] = useState([])
     const [activeUpload, setActiveUpload] = useState(null)
     const [error, setError] = useState('')
+
+    const [pendingQueueCount, setPendingQueueCount] = useState(0)
+    const [isQueueModalOpen, setIsQueueModalOpen] = useState(false)
 
     // Receipts state
     const [receipts, setReceipts] = useState([])
@@ -286,6 +291,8 @@ function App() {
         setActiveUpload({ id: queuedUpload.id, fileName: queuedUpload.file.name })
 
         try {
+            if (!navigator.onLine) throw new Error('offline')
+
             const formData = new FormData()
             formData.append('file', queuedUpload.file)
 
@@ -499,13 +506,49 @@ function App() {
         setCurrentUser(null)
     }
 
+    const updateQueueCount = useCallback(async () => {
+        const actions = await offlineDb.getPendingActions()
+        setPendingQueueCount(actions ? actions.length : 0)
+    }, [])
+
+    useEffect(() => {
+        void updateQueueCount()
+        const unsubscribe = subscribeToSyncQueue(updateQueueCount)
+        return () => unsubscribe()
+    }, [updateQueueCount])
+
     useEffect(() => {
         if (isOnline && isAuthorized) {
             void flushSyncQueue(apiBaseUrl).then(() => {
                 void refreshReceipts()
             })
         }
+
+        function handleOnlineEvent() {
+            if (isAuthorized) {
+                toast.info('Network connection restored. Auto-syncing pending actions...')
+                void flushSyncQueue(apiBaseUrl).then(() => {
+                    void refreshReceipts()
+                })
+            }
+        }
+
+        window.addEventListener('online', handleOnlineEvent)
+        return () => window.removeEventListener('online', handleOnlineEvent)
     }, [apiBaseUrl, isAuthorized, isOnline, refreshReceipts])
+
+    // Background auto-sync polling whenever items are queued and device is online
+    useEffect(() => {
+        if (!isOnline || !isAuthorized || pendingQueueCount === 0) return
+
+        const timer = setInterval(() => {
+            void flushSyncQueue(apiBaseUrl).then(() => {
+                void refreshReceipts()
+            })
+        }, 5000)
+
+        return () => clearInterval(timer)
+    }, [apiBaseUrl, isAuthorized, isOnline, pendingQueueCount, refreshReceipts])
 
     if (isRestoringSession) {
         return (
@@ -633,7 +676,14 @@ function App() {
                 <div className="pointer-events-none absolute -right-20 top-[28rem] h-72 w-72 rounded-full bg-accent/10 blur-3xl" />
 
                 <div className="relative mx-auto max-w-6xl px-4 pb-20 pt-8 sm:px-6 lg:px-8">
-                    <AppHeader health={health} currentUser={currentUser} onLogout={handleLogout} isOnline={isOnline} />
+                    <AppHeader
+                        health={health}
+                        currentUser={currentUser}
+                        onLogout={handleLogout}
+                        isOnline={isOnline}
+                        pendingQueueCount={pendingQueueCount}
+                        onOpenQueueModal={() => setIsQueueModalOpen(true)}
+                    />
 
                     <Navbar />
 
@@ -736,6 +786,18 @@ function App() {
                     </div>
                 </div>
             ) : null}
+
+            <SyncQueueWidget
+                pendingQueueCount={pendingQueueCount}
+                onClick={() => setIsQueueModalOpen(true)}
+            />
+
+            <SyncQueueModal
+                isOpen={isQueueModalOpen}
+                onClose={() => setIsQueueModalOpen(false)}
+                apiBaseUrl={apiBaseUrl}
+                onSyncSuccess={refreshReceipts}
+            />
         </div>
     )
 }

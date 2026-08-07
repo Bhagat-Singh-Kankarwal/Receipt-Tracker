@@ -235,6 +235,9 @@ export const offlineDb = {
                 currentQueue.push(item)
             }
             localStorage.setItem(LOCAL_STORAGE_KEYS.SYNC_QUEUE, JSON.stringify(currentQueue))
+            if (typeof window !== 'undefined' && window.dispatchEvent) {
+                window.dispatchEvent(new CustomEvent('offline_queue_changed'))
+            }
             return item
         } catch (e) {
             console.error('Failed to enqueue sync action', e)

@@ -212,15 +212,16 @@ function ReceiptsPage({
         setEditError('')
         setIsSavingEdit(true)
 
-        try {
-            const normalizedSupermarketName = String(draftSupermarketName || '').trim() || null
+        const normalizedSupermarketName = String(draftSupermarketName || '').trim() || null
+        const normalizedItems = draftItems
+            .map((entry) => ({
+                item: String(entry.item || '').trim(),
+                price: String(entry.price || '').trim(),
+            }))
+            .filter((entry) => entry.item || entry.price)
 
-            const normalizedItems = draftItems
-                .map((entry) => ({
-                    item: String(entry.item || '').trim(),
-                    price: String(entry.price || '').trim(),
-                }))
-                .filter((entry) => entry.item || entry.price)
+        try {
+            if (!navigator.onLine) throw new Error('offline')
 
             const response = await fetch(`${apiBaseUrl}/api/receipts/${receiptId}`, {
                 method: 'PATCH',
@@ -293,6 +294,8 @@ function ReceiptsPage({
         setDeletingReceiptId(receipt.id)
 
         try {
+            if (!navigator.onLine) throw new Error('offline')
+
             const response = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}`, {
                 method: 'DELETE',
                 credentials: 'include',
@@ -377,6 +380,35 @@ function ReceiptsPage({
                             <option value="date_asc">Date (Oldest first)</option>
                             <option value="uploaded">Upload Date (Recent)</option>
                         </select>
+
+                        <button
+                            type="button"
+                            onClick={loadReceipts}
+                            disabled={isLoadingReceipts || isLoadingMoreReceipts}
+                            aria-label="Refresh receipt list"
+                            title={isLoadingReceipts ? 'Refreshing list...' : 'Refresh list'}
+                            className={classNames(
+                                'inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-primary/50 bg-primary text-[#fff8ee] shadow-lift transition duration-300 hover:bg-primary-deep active:scale-95 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-highlight/50',
+                                isLoadingReceipts || isLoadingMoreReceipts ? 'cursor-wait opacity-75' : '',
+                            )}
+                        >
+                            <svg
+                                xmlns="http://www.w3.org/2000/svg"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                className={classNames('h-4 w-4', isLoadingReceipts ? 'animate-spin' : '')}
+                                aria-hidden="true"
+                            >
+                                <path d="M21 2v6h-6" />
+                                <path d="M3 12a9 9 0 0 1 15.5-6.36L21 8" />
+                                <path d="M3 22v-6h6" />
+                                <path d="M21 12a9 9 0 0 1-15.5 6.36L3 16" />
+                            </svg>
+                        </button>
                     </div>
                 </div>
             </article>
@@ -645,35 +677,6 @@ function ReceiptsPage({
                     )}
                 </div>
             ) : null}
-
-            <button
-                type="button"
-                onClick={loadReceipts}
-                disabled={isLoadingReceipts || isLoadingMoreReceipts}
-                aria-label="Refresh receipt list"
-                title={isLoadingReceipts ? 'Refreshing list...' : 'Refresh list'}
-                className={classNames(
-                    'fixed bottom-6 right-6 z-40 inline-flex h-11 w-11 items-center justify-center rounded-xl border border-primary/50 bg-primary text-[#fff8ee] shadow-lift transition duration-300 hover:bg-primary-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-highlight/50',
-                    isLoadingReceipts || isLoadingMoreReceipts ? 'cursor-wait opacity-75' : '',
-                )}
-            >
-                <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    className={classNames('h-5 w-5', isLoadingReceipts ? 'animate-spin' : '')}
-                    aria-hidden="true"
-                >
-                    <path d="M21 2v6h-6" />
-                    <path d="M3 12a9 9 0 0 1 15.5-6.36L21 8" />
-                    <path d="M3 22v-6h6" />
-                    <path d="M21 12a9 9 0 0 1-15.5 6.36L3 16" />
-                </svg>
-            </button>
         </section>
     )
 }
