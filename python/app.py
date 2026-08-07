@@ -4,8 +4,8 @@ import json
 import math
 import os
 import re
+import sys
 import uuid
-import secrets
 from io import BytesIO
 from datetime import datetime, date, timezone, timedelta
 from typing import Any
@@ -35,24 +35,35 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 load_dotenv()
 
-PROMPT = (
-    "You are an OCR extraction agent. Read the receipt image and return only valid JSON. "
-    "Do not include markdown, code fences, or commentary. Use null when a value cannot be found. "
-    "The JSON shape must be: {"
-    '"supermarket_name": string|null, '
-    '"currency": string|null, '
-    '"items": [{"item": string, "price": string}], '
-    '"total": string|null, '
-    '"date": string|null'
-    "}. Extract the supermarket name, currency, items with prices, total, and date from this receipt image. "
-    "IMPORTANT: Omit any leading article numbers, PLU codes, or numerical product IDs that appear before the item name. For example, for '740676 Chips Orient./Pep.', extract item as 'Chips Orient./Pep.'. "
-    "Return only JSON."
-)
+PROMPT = """You are a precise receipt OCR extraction agent. Analyze the provided receipt image and extract the key data into valid JSON format.
+
+Constraints:
+1. Return ONLY pure valid JSON. Do not include markdown formatting (like ```json), commentary, or preambles.
+2. Use null for any field that cannot be clearly found on the receipt.
+3. Maintain item ordering as listed on the receipt.
+4. Keep original currency symbols or standard 3-letter codes if present (e.g., "$", "EUR", "USD").
+5. IMPORTANT: Omit any leading article numbers, PLU codes, or numerical product IDs that appear before the item name. For example, for '740676 Chips Orient./Pep.', extract item as 'Chips Orient./Pep.'.
+
+JSON Structure:
+{
+  "supermarket_name": string | null,
+  "currency": string | null,
+  "items": [
+    {
+      "item": string,
+      "price": string
+    }
+  ],
+  "total": string | null,
+  "date": string | null
+}
+"""
 
 ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 DEFAULT_MODEL = "qwen/qwen3.6-27b"
 JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "75"))
+MAX_IMAGE_DIMENSION = int(os.getenv("MAX_IMAGE_DIMENSION", "800"))
 ALLOWED_ORIGIN = (os.getenv("ALLOWED_ORIGIN") or "").strip()
 SECRET_KEY = os.getenv("SECRET_KEY")
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
@@ -262,14 +273,31 @@ def clean_llm_output(text: str) -> tuple[str, str | None]:
     if not text:
         return "", None
 
+    # Try to extract a properly closed <think>...</think> block
     think_match = re.search(r"<think>(.*?)</think>", text, flags=re.DOTALL | re.IGNORECASE)
     thinking_process = think_match.group(1).strip() if think_match else None
 
+    # Remove properly closed <think>...</think> blocks first
     cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+
+    # If an unclosed <think> block remains (truncated output), strip everything from it onwards.
+    # This happens when the model runs out of tokens mid-thought and never writes the final JSON.
+    unclosed_match = re.search(r"<think>", cleaned, flags=re.IGNORECASE)
+    if unclosed_match:
+        cleaned = cleaned[: unclosed_match.start()].strip()
+
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned).strip()
 
     return cleaned, thinking_process
+
+
+class LLMParseError(Exception):
+    def __init__(self, message: str, raw_text: str = "", cleaned_text: str = ""):
+        super().__init__(message)
+        self.message = message
+        self.raw_text = raw_text
+        self.cleaned_text = cleaned_text
 
 
 def parse_json_from_text(text: str) -> dict[str, Any]:
@@ -284,16 +312,28 @@ def parse_json_from_text(text: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         pass
 
+    # Try matching first {...} block using regex
+    json_match = re.search(r"\{[\s\S]*\}", text)
+    if json_match:
+        try:
+            parsed = json.loads(json_match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
     start = text.find("{")
     end = text.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        raise ValueError("Model response did not contain a valid JSON object.")
+    if start != -1 and end != -1 and end > start:
+        candidate = text[start : end + 1]
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
 
-    candidate = text[start : end + 1]
-    parsed = json.loads(candidate)
-    if not isinstance(parsed, dict):
-        raise ValueError("Extracted model JSON is not an object.")
-    return parsed
+    raise ValueError("Model response did not contain a valid JSON object.")
 
 
 def normalize_receipt_payload(data: dict[str, Any]) -> dict[str, Any]:
@@ -402,14 +442,17 @@ def infer_receipt(image_bytes: bytes, mime_type: str) -> tuple[dict[str, Any], s
             },
         ],
         temperature=0.2,
-        max_completion_tokens=2048,
+        max_completion_tokens=4096,
         top_p=0.95,
         stream=False,
     )
 
     raw_text = (completion.choices[0].message.content or "").strip()
     cleaned_text, _ = clean_llm_output(raw_text)
-    parsed = parse_json_from_text(cleaned_text)
+    try:
+        parsed = parse_json_from_text(cleaned_text)
+    except Exception as exc:
+        raise LLMParseError(str(exc), raw_text=raw_text, cleaned_text=cleaned_text) from exc
     return normalize_receipt_payload(parsed), raw_text
 
 
@@ -433,6 +476,10 @@ def compress_image_to_jpeg(image_bytes: bytes) -> bytes:
                 working = background
             else:
                 working = img.convert("RGB")
+
+            if MAX_IMAGE_DIMENSION > 0 and max(working.width, working.height) > MAX_IMAGE_DIMENSION:
+                resample = getattr(Image, "Resampling", Image).LANCZOS
+                working.thumbnail((MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION), resample)
 
             output_buffer = BytesIO()
             working.save(output_buffer, format="JPEG", optimize=True, quality=quality)
@@ -684,14 +731,14 @@ def extract_receipt() -> tuple[Any, int]:
                 {
                     "success": True,
                     "receipt_id": receipt.id,
-                    "model": os.getenv("GROQ_MODEL", DEFAULT_MODEL),
-                    "original_size_bytes": len(original_image_bytes),
-                    "compressed_size_bytes": len(compressed_image_bytes),
                     "data": extracted,
                 }
             ),
             200,
         )
+    except LLMParseError as exc:
+        db.session.rollback()
+        return jsonify({"error": "Receipt extraction failed.", "detail": exc.message}), 500
     except InvalidImageError as exc:
         db.session.rollback()
         return jsonify({"error": str(exc)}), 400

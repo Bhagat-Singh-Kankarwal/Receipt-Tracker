@@ -574,7 +574,7 @@ function App() {
             <div>
                 <Toaster richColors />
                 <main className="relative min-h-screen overflow-x-hidden bg-surface font-body text-ink">
-                    <div className="pointer-events-none absolute inset-x-0 top-[-280px] h-[520px] bg-[radial-gradient(circle_at_22%_45%,rgba(155,94,61,0.2),transparent_55%),radial-gradient(circle_at_82%_25%,rgba(95,110,87,0.18),transparent_48%)]" />
+                    <div className="pointer-events-none absolute inset-x-0 -top-70 h-130 bg-[radial-gradient(circle_at_22%_45%,rgba(155,94,61,0.2),transparent_55%),radial-gradient(circle_at_82%_25%,rgba(95,110,87,0.18),transparent_48%)]" />
                     <div className="relative mx-auto flex min-h-screen max-w-lg items-center px-4 py-8 sm:px-6">
                         <section className="w-full rounded-[1.6rem] border border-line/90 bg-panel p-6 text-center shadow-card sm:p-7">
                             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">Protected Workspace</p>
@@ -592,7 +592,7 @@ function App() {
             <div>
                 <Toaster richColors />
                 <main className="relative min-h-screen overflow-x-hidden bg-surface font-body text-ink">
-                    <div className="pointer-events-none absolute inset-x-0 top-[-280px] h-[520px] bg-[radial-gradient(circle_at_22%_45%,rgba(155,94,61,0.2),transparent_55%),radial-gradient(circle_at_82%_25%,rgba(95,110,87,0.18),transparent_48%)]" />
+                    <div className="pointer-events-none absolute inset-x-0 -top-70 h-130 bg-[radial-gradient(circle_at_22%_45%,rgba(155,94,61,0.2),transparent_55%),radial-gradient(circle_at_82%_25%,rgba(95,110,87,0.18),transparent_48%)]" />
                     <div className="relative mx-auto flex min-h-screen max-w-lg items-center px-4 py-8 sm:px-6">
                         <section className="w-full rounded-[1.6rem] border border-line/90 bg-panel p-6 shadow-card sm:p-7">
                             <div className="mb-5 flex justify-center gap-6 border-b border-line pb-3">
@@ -690,9 +690,9 @@ function App() {
         <div>
             <Toaster richColors />
             <main className="relative min-h-screen overflow-x-hidden bg-surface font-body text-ink">
-                <div className="pointer-events-none absolute inset-x-0 top-[-280px] h-[520px] bg-[radial-gradient(circle_at_22%_45%,rgba(155,94,61,0.2),transparent_55%),radial-gradient(circle_at_82%_25%,rgba(95,110,87,0.18),transparent_48%)]" />
+                <div className="pointer-events-none absolute inset-x-0 -top-70 h-130 bg-[radial-gradient(circle_at_22%_45%,rgba(155,94,61,0.2),transparent_55%),radial-gradient(circle_at_82%_25%,rgba(95,110,87,0.18),transparent_48%)]" />
                 <div className="pointer-events-none absolute -left-24 top-72 h-72 w-72 rounded-full bg-primary/10 blur-3xl" />
-                <div className="pointer-events-none absolute -right-20 top-[28rem] h-72 w-72 rounded-full bg-accent/10 blur-3xl" />
+                <div className="pointer-events-none absolute -right-20 top-112 h-72 w-72 rounded-full bg-accent/10 blur-3xl" />
 
                 <div className="relative mx-auto max-w-6xl px-4 pb-20 pt-8 sm:px-6 lg:px-8">
                     <AppHeader
