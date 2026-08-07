@@ -1,5 +1,6 @@
 import { offlineDb } from './offlineDb'
 import { toast } from 'sonner'
+import { fetchApi } from './fetchApi'
 
 const listeners = new Set()
 
@@ -93,9 +94,8 @@ export async function flushSyncQueue(apiBaseUrl) {
                     const formData = new FormData()
                     formData.append('file', file)
 
-                    const response = await fetch(`${apiBaseUrl}/api/receipts/extract`, {
+                    const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/extract`, {
                         method: 'POST',
-                        credentials: 'include',
                         body: formData,
                     })
 
@@ -136,10 +136,9 @@ export async function flushSyncQueue(apiBaseUrl) {
                         await sleep(2000)
                     }
                 } else if (action.type === 'PATCH_RECEIPT') {
-                    const response = await fetch(`${apiBaseUrl}/api/receipts/${action.payload.receiptId}`, {
+                    const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/${action.payload.receiptId}`, {
                         method: 'PATCH',
                         headers: { 'Content-Type': 'application/json' },
-                        credentials: 'include',
                         body: JSON.stringify(action.payload.data),
                     })
                     if (response.ok) {
@@ -154,9 +153,8 @@ export async function flushSyncQueue(apiBaseUrl) {
                         notifyQueueChanged()
                     }
                 } else if (action.type === 'DELETE_RECEIPT') {
-                    const response = await fetch(`${apiBaseUrl}/api/receipts/${action.payload.receiptId}`, {
+                    const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/${action.payload.receiptId}`, {
                         method: 'DELETE',
-                        credentials: 'include',
                     })
                     if (response.ok || response.status === 404) {
                         await offlineDb.removePendingAction(action.id)

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { formatMoney, normalizeCurrency } from '../utils/receiptHelpers'
 import { offlineDb } from '../utils/offlineDb'
+import { fetchApi } from '../utils/fetchApi'
 
 
 // In-memory cache across tab switches for instant tab loading
@@ -34,9 +35,7 @@ function ItemsPage({ apiBaseUrl }) {
     const fetchAvailableMonths = useCallback(async () => {
         try {
             if (!navigator.onLine) throw new Error('offline')
-            const response = await fetch(`${apiBaseUrl}/api/items/months`, {
-                credentials: 'include',
-            })
+            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/items/months`)
             if (response.ok) {
                 const data = await response.json()
                 const months = data.months || []
@@ -85,9 +84,7 @@ function ItemsPage({ apiBaseUrl }) {
             params.set('limit', String(ITEMS_PAGE_SIZE))
             params.set('offset', String(offset))
 
-            const response = await fetch(`${apiBaseUrl}/api/items/search?${params.toString()}`, {
-                credentials: 'include',
-            })
+            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/items/search?${params.toString()}`)
 
             const payload = await response.json()
             if (!response.ok) {

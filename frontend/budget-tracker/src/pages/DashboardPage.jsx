@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import Chart from 'chart.js/auto'
 import { formatMoney } from '../utils/receiptHelpers'
 import { offlineDb } from '../utils/offlineDb'
+import { fetchApi } from '../utils/fetchApi'
 
 
 const CHART_COLORS = ['#9B5E3D', '#C1885F', '#5F6E57', '#B97E4F', '#7C432B', '#8D9D83']
@@ -31,7 +32,7 @@ function DashboardPage({ dashboard: fallbackDashboard, apiBaseUrl }) {
         async function fetchSummary() {
             try {
                 if (!navigator.onLine) throw new Error('offline')
-                const res = await fetch(`${apiBaseUrl}/api/dashboard/summary`, { credentials: 'include' })
+                const res = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/dashboard/summary`)
                 if (res.ok) {
                     const data = await res.json()
                     if (isActive) setSummaryData(data)
@@ -95,9 +96,7 @@ function DashboardPage({ dashboard: fallbackDashboard, apiBaseUrl }) {
         async function fetchTopItems() {
             try {
                 if (!navigator.onLine) throw new Error('offline')
-                const response = await fetch(`${apiBaseUrl}/api/dashboard/top-items`, {
-                    credentials: 'include',
-                })
+                const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/dashboard/top-items`)
                 if (response.ok) {
                     const data = await response.json()
                     const items = data.top_items || []

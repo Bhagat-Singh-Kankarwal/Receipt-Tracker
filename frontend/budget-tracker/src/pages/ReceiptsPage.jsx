@@ -9,6 +9,7 @@ import {
 } from '../utils/receiptHelpers'
 import { offlineDb } from '../utils/offlineDb'
 import { toast } from 'sonner'
+import { fetchApi } from '../utils/fetchApi'
 
 
 function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
@@ -43,8 +44,7 @@ function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
                     // If online, silently refresh cache in background
                     if (navigator.onLine) {
                         try {
-                            const res = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}/image`, {
-                                credentials: 'include',
+                            const res = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/${receipt.id}/image`, {
                                 signal: abortController.signal,
                             })
                             if (res.ok) {
@@ -72,8 +72,7 @@ function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
 
             // 3. Online & not cached — fetch from network
             try {
-                const response = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}/image`, {
-                    credentials: 'include',
+                const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/${receipt.id}/image`, {
                     signal: abortController.signal,
                 })
 
@@ -224,12 +223,11 @@ function ReceiptsPage({
         try {
             if (!navigator.onLine) throw new Error('offline')
 
-            const response = await fetch(`${apiBaseUrl}/api/receipts/${receiptId}`, {
+            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/${receiptId}`, {
                 method: 'PATCH',
                 headers: {
                     'Content-Type': 'application/json',
                 },
-                credentials: 'include',
                 body: JSON.stringify({
                     supermarket_name: normalizedSupermarketName,
                     items: normalizedItems,
@@ -297,9 +295,8 @@ function ReceiptsPage({
         try {
             if (!navigator.onLine) throw new Error('offline')
 
-            const response = await fetch(`${apiBaseUrl}/api/receipts/${receipt.id}`, {
+            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/${receipt.id}`, {
                 method: 'DELETE',
-                credentials: 'include',
             })
 
             const payload = await response.json()
@@ -341,9 +338,7 @@ function ReceiptsPage({
             try {
                 const existing = await offlineDb.getReceiptImage(r.id)
                 if (!existing) {
-                    const response = await fetch(`${apiBaseUrl}/api/receipts/${r.id}/image`, {
-                        credentials: 'include',
-                    })
+                    const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/${r.id}/image`)
                     if (response.ok) {
                         const blob = await response.blob()
                         void offlineDb.saveReceiptImage(r.id, blob)

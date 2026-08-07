@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import math
 import os
@@ -6,12 +7,26 @@ import re
 import uuid
 import secrets
 from io import BytesIO
-from datetime import datetime, date, timezone
+from datetime import datetime, date, timezone, timedelta
 from typing import Any
 
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, request, session, g, send_from_directory
+from flask import Flask, Response, jsonify, request, g, send_from_directory
 from flask_cors import CORS
+from flask_jwt_extended import (
+    JWTManager,
+    create_access_token,
+    create_refresh_token,
+    get_csrf_token,
+    jwt_required,
+    get_jwt_identity,
+    get_jwt,
+    set_access_cookies,
+    set_refresh_cookies,
+    unset_jwt_cookies,
+)
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from flask_sqlalchemy import SQLAlchemy
 from groq import Groq, RateLimitError
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -47,8 +62,24 @@ app.secret_key = SECRET_KEY
 
 app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///receipt_tracker.db"
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-app.config["SESSION_COOKIE_SAMESITE"] = "None"
-app.config["SESSION_COOKIE_SECURE"] = True
+
+# Derive a 256-bit (32+ byte) HMAC secret key for JWT signing to prevent InsecureKeyLengthWarning
+jwt_secret_raw = (SECRET_KEY).encode("utf-8")
+JWT_SECRET_KEY = hashlib.sha256(jwt_secret_raw).hexdigest()
+
+# JWT configuration — tokens stored in httpOnly cookies
+app.config["JWT_SECRET_KEY"] = JWT_SECRET_KEY
+app.config["JWT_TOKEN_LOCATION"] = ["cookies"]
+app.config["JWT_COOKIE_SECURE"] = True
+app.config["JWT_COOKIE_SAMESITE"] = "None"
+app.config["JWT_COOKIE_CSRF_PROTECT"] = True
+app.config["JWT_ACCESS_CSRF_HEADER_NAME"] = "X-CSRF-TOKEN"
+app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(minutes=15)
+app.config["JWT_REFRESH_TOKEN_EXPIRES"] = timedelta(days=30)
+
+JWT_COOKIE_DOMAIN = os.getenv("JWT_COOKIE_DOMAIN")
+if JWT_COOKIE_DOMAIN:
+    app.config["JWT_COOKIE_DOMAIN"] = JWT_COOKIE_DOMAIN
 
 UPLOAD_FOLDER = os.path.join(app.instance_path, "uploads")
 
@@ -57,7 +88,7 @@ if ALLOWED_ORIGIN:
         app,
         resources={r"/*": {"origins": [ALLOWED_ORIGIN]}},
         methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "X-Requested-With"],
+        allow_headers=["Content-Type", "X-Requested-With", "X-CSRF-TOKEN"],
         supports_credentials=True,
     )
 else:
@@ -65,6 +96,27 @@ else:
 
 application = app
 db = SQLAlchemy(app)
+jwt = JWTManager(app)
+
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=[],
+    storage_uri="memory://",
+)
+
+
+@app.errorhandler(429)
+def ratelimit_handler(e: Any) -> tuple[Any, int]:
+    return (
+        jsonify(
+            {
+                "error": "Too many requests. Please wait a moment before trying again.",
+                "detail": str(getattr(e, "description", e)),
+            }
+        ),
+        429,
+    )
 
 
 class InvalidImageError(Exception):
@@ -162,10 +214,40 @@ class ReceiptItem(db.Model):
         }
 
 
+class TokenBlocklist(db.Model):
+    """Stores revoked JWT jti values so logout truly invalidates tokens server-side."""
+    __tablename__ = "token_blocklist"
+
+    id = db.Column(db.Integer, primary_key=True)
+    jti = db.Column(db.String(36), nullable=False, unique=True, index=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+@jwt.token_in_blocklist_loader
+def check_if_token_revoked(jwt_header: dict, jwt_payload: dict) -> bool:
+    jti = jwt_payload["jti"]
+    return db.session.query(TokenBlocklist.id).filter_by(jti=jti).scalar() is not None
+
+
+def cleanup_expired_tokens() -> None:
+    """Deletes revoked JWT jti entries older than 30 days (max refresh token age)."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+    TokenBlocklist.query.filter(TokenBlocklist.created_at < cutoff).delete()
+    db.session.commit()
+
+
 with app.app_context():
     os.makedirs(app.instance_path, exist_ok=True)
     os.makedirs(UPLOAD_FOLDER, exist_ok=True)
     db.create_all()
+    try:
+        cleanup_expired_tokens()
+    except Exception:
+        db.session.rollback()
 
 
 # Helper Functions
@@ -390,35 +472,16 @@ def sync_receipt_items(receipt: Receipt, payload_data: dict[str, Any]) -> None:
             db.session.add(db_item)
 
 
-# Authentication Middleware
-def get_current_user() -> User | None:
-    user_id = session.get("user_id")
-    if user_id:
-        return User.query.get(user_id)
-    return None
-
-
-@app.before_request
-def check_authentication() -> Response | tuple[Any, int] | None:
-    if request.method == "OPTIONS":
-        return None
-
-    path = request.path or ""
-
-    # Exclude non-API routes and public auth endpoints
-    if path in ("/", "/health", "/api/auth/login", "/api/auth/register", "/api/auth/me"):
-        return None
-
-    if not path.startswith("/api/"):
-        return None
-
-    user = get_current_user()
+# Authentication Helpers
+def load_current_user() -> User:
+    """Load the authenticated user from the JWT identity. Must be called inside a @jwt_required() route."""
+    user_id = get_jwt_identity()
+    if not user_id:
+        raise ValueError("No user identity found")
+    user = User.query.get(int(user_id))
     if not user:
-        return jsonify({"error": "Unauthorized. Please log in."}), 401
-
-    g.current_user = user
-    return None
-
+        raise ValueError("User not found")
+    return user
 
 # Authentication Endpoints
 @app.get("/")
@@ -432,14 +495,25 @@ def health() -> tuple[Any, int]:
 
 
 @app.get("/api/auth/me")
+@jwt_required(optional=True)
 def auth_me() -> tuple[Any, int]:
-    user = get_current_user()
+    user_id = get_jwt_identity()
+    if not user_id:
+        return jsonify({"authenticated": False}), 401
+    try:
+        user = User.query.get(int(user_id))
+    except (ValueError, TypeError):
+        return jsonify({"authenticated": False}), 401
     if not user:
         return jsonify({"authenticated": False}), 401
-    return jsonify({"authenticated": True, "user": user.to_dict()}), 200
+
+    raw_jwt = get_jwt()
+    csrf_token = raw_jwt.get("csrf") if isinstance(raw_jwt, dict) else None
+    return jsonify({"authenticated": True, "user": user.to_dict(), "csrf_token": csrf_token}), 200
 
 
 @app.post("/api/auth/register")
+@limiter.limit("5 per hour")
 def register() -> tuple[Any, int]:
     payload = request.get_json(silent=True) or {}
     email = (payload.get("email") or "").strip().lower()
@@ -461,11 +535,17 @@ def register() -> tuple[Any, int]:
     db.session.add(user)
     db.session.commit()
 
-    session["user_id"] = user.id
-    return jsonify({"success": True, "user": user.to_dict()}), 201
+    access_token = create_access_token(identity=str(user.id))
+    refresh_token = create_refresh_token(identity=str(user.id))
+    csrf_token = get_csrf_token(access_token)
+    response = jsonify({"success": True, "user": user.to_dict(), "csrf_token": csrf_token})
+    set_access_cookies(response, access_token)
+    set_refresh_cookies(response, refresh_token)
+    return response, 201
 
 
 @app.post("/api/auth/login")
+@limiter.limit("5 per minute")
 def login() -> tuple[Any, int]:
     payload = request.get_json(silent=True) or {}
     email = (payload.get("email") or "").strip().lower()
@@ -475,20 +555,44 @@ def login() -> tuple[Any, int]:
     if not user or not check_password_hash(user.password_hash, password):
         return jsonify({"error": "Invalid email or password."}), 401
 
-    session["user_id"] = user.id
-    return jsonify({"success": True, "user": user.to_dict()}), 200
+    access_token = create_access_token(identity=str(user.id))
+    refresh_token = create_refresh_token(identity=str(user.id))
+    csrf_token = get_csrf_token(access_token)
+    response = jsonify({"success": True, "user": user.to_dict(), "csrf_token": csrf_token})
+    set_access_cookies(response, access_token)
+    set_refresh_cookies(response, refresh_token)
+    return response, 200
 
 
 @app.post("/api/auth/logout")
+@jwt_required(verify_type=False)
 def logout() -> tuple[Any, int]:
-    session.pop("user_id", None)
-    return jsonify({"success": True}), 200
+    jti = get_jwt()["jti"]
+    blocklist_entry = TokenBlocklist(jti=jti)
+    db.session.add(blocklist_entry)
+    db.session.commit()
+    response = jsonify({"success": True})
+    unset_jwt_cookies(response)
+    return response, 200
+
+
+@app.post("/api/auth/refresh")
+@jwt_required(refresh=True)
+def refresh_token() -> tuple[Any, int]:
+    """Issue a new access token using the refresh token cookie."""
+    user_id = get_jwt_identity()
+    new_access_token = create_access_token(identity=str(user_id))
+    csrf_token = get_csrf_token(new_access_token)
+    response = jsonify({"refreshed": True, "csrf_token": csrf_token})
+    set_access_cookies(response, new_access_token)
+    return response, 200
 
 
 # Receipt API Endpoints
 @app.post("/api/receipts/extract")
+@jwt_required()
 def extract_receipt() -> tuple[Any, int]:
-    user = g.current_user
+    user = load_current_user()
 
     if "file" not in request.files:
         return jsonify({"error": "No file uploaded. Use form-data field named 'file'."}), 400
@@ -614,8 +718,9 @@ def extract_receipt() -> tuple[Any, int]:
 
 
 @app.get("/api/receipts")
+@jwt_required()
 def list_receipts() -> tuple[Any, int]:
-    user = g.current_user
+    user = load_current_user()
 
     limit = request.args.get("limit", default=20, type=int) or 20
     limit = max(1, min(limit, 100))
@@ -656,8 +761,9 @@ def list_receipts() -> tuple[Any, int]:
 
 
 @app.get("/api/receipts/<int:receipt_id>")
+@jwt_required()
 def get_receipt(receipt_id: int) -> tuple[Any, int]:
-    user = g.current_user
+    user = load_current_user()
     receipt = Receipt.query.filter_by(id=receipt_id, user_id=user.id).first()
     if not receipt:
         return jsonify({"error": "Receipt not found."}), 404
@@ -665,8 +771,9 @@ def get_receipt(receipt_id: int) -> tuple[Any, int]:
 
 
 @app.patch("/api/receipts/<int:receipt_id>")
+@jwt_required()
 def update_receipt(receipt_id: int) -> tuple[Any, int]:
-    user = g.current_user
+    user = load_current_user()
     receipt = Receipt.query.filter_by(id=receipt_id, user_id=user.id).first()
     if not receipt:
         return jsonify({"error": "Receipt not found."}), 404
@@ -741,8 +848,9 @@ def update_receipt(receipt_id: int) -> tuple[Any, int]:
 
 
 @app.delete("/api/receipts/<int:receipt_id>")
+@jwt_required()
 def delete_receipt(receipt_id: int) -> tuple[Any, int]:
-    user = g.current_user
+    user = load_current_user()
     receipt = Receipt.query.filter_by(id=receipt_id, user_id=user.id).first()
     if not receipt:
         return jsonify({"error": "Receipt not found."}), 404
@@ -762,8 +870,9 @@ def delete_receipt(receipt_id: int) -> tuple[Any, int]:
 
 
 @app.get("/api/receipts/<int:receipt_id>/image")
+@jwt_required()
 def get_receipt_image(receipt_id: int) -> Response | tuple[Any, int]:
-    user = g.current_user
+    user = load_current_user()
     receipt = Receipt.query.filter_by(id=receipt_id, user_id=user.id).first()
     if not receipt or not receipt.image_path:
         return jsonify({"error": "Receipt not found."}), 404
@@ -776,9 +885,10 @@ def get_receipt_image(receipt_id: int) -> Response | tuple[Any, int]:
 
 # Scalable Items Search & Analytics Endpoints
 @app.get("/api/items/months")
+@jwt_required()
 def get_available_months() -> tuple[Any, int]:
     """Returns available YYYY-MM months for filtering items."""
-    user = g.current_user
+    user = load_current_user()
     dates = (
         db.session.query(ReceiptItem.receipt_date)
         .filter(ReceiptItem.user_id == user.id, ReceiptItem.receipt_date.isnot(None))
@@ -797,9 +907,10 @@ def get_available_months() -> tuple[Any, int]:
 
 
 @app.get("/api/items/search")
+@jwt_required()
 def search_items() -> tuple[Any, int]:
     """Scalable database-level search for items across all user receipts with month filtering."""
-    user = g.current_user
+    user = load_current_user()
     query_str = (request.args.get("q") or "").strip()
     month_filter = (request.args.get("month") or "").strip()
 
@@ -921,9 +1032,10 @@ def search_items() -> tuple[Any, int]:
 
 
 @app.get("/api/dashboard/summary")
+@jwt_required()
 def get_dashboard_summary() -> tuple[Any, int]:
     """Computes total spend, average spend, top stores, and monthly spend breakdown across ALL user receipts."""
-    user = g.current_user
+    user = load_current_user()
     receipts = Receipt.query.filter_by(user_id=user.id).all()
 
     total_receipts = len(receipts)
@@ -990,9 +1102,10 @@ def get_dashboard_summary() -> tuple[Any, int]:
 
 
 @app.get("/api/dashboard/top-items")
+@jwt_required()
 def get_top_items() -> tuple[Any, int]:
     """Returns top 5 most purchased items for the authenticated user."""
-    user = g.current_user
+    user = load_current_user()
     top_query = (
         db.session.query(
             ReceiptItem.item_name,

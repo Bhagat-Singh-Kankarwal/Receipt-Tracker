@@ -27,7 +27,7 @@ function AppHeader({ health, currentUser, onLogout, isOnline = true }) {
             : 'bg-rose-500'
 
     return (
-        <header className="relative overflow-hidden rounded-[2rem] border border-line/90 bg-panel/95 p-5 shadow-card sm:p-7">
+        <header className="relative isolate overflow-hidden transform-gpu rounded-4xl border border-line/90 bg-panel/95 p-5 shadow-card sm:p-7 [background-clip:padding-box] [webkit-mask-image:-webkit-radial-gradient(white,black)]">
             <div className="pointer-events-none absolute -left-16 top-0 h-48 w-48 rounded-full bg-primary/15 blur-3xl" />
             <div className="pointer-events-none absolute -right-16 bottom-0 h-56 w-56 rounded-full bg-accent/20 blur-3xl" />
 

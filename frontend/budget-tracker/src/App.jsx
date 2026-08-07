@@ -13,6 +13,7 @@ import { flushSyncQueue, subscribeToSyncQueue } from './utils/syncQueue'
 import SyncQueueModal from './components/SyncQueueModal'
 import SyncQueueWidget from './components/SyncQueueWidget'
 import { Toaster, toast } from 'sonner'
+import { clearCsrfToken, fetchApi, setCsrfToken } from './utils/fetchApi'
 
 
 const DEFAULT_BASE_URL =
@@ -59,13 +60,14 @@ function App() {
 
         async function restoreSession() {
             try {
-                const meRes = await fetch(`${apiBaseUrl}/api/auth/me`, {
-                    credentials: 'include',
-                })
+                const meRes = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/auth/me`)
 
                 if (meRes.ok) {
-                    const meData = await meRes.json()
+                    const meData = await meRes.json().catch(() => ({}))
                     if (meData.authenticated && isActive) {
+                        if (meData.csrf_token) {
+                            setCsrfToken(meData.csrf_token)
+                        }
                         setIsAuthorized(true)
                         setCurrentUser(meData.user || null)
                         setAuthError('')
@@ -191,13 +193,16 @@ function App() {
 
         try {
             if (!navigator.onLine) throw new Error('offline')
-            const response = await fetch(
+            const response = await fetchApi(
+                apiBaseUrl,
                 `${apiBaseUrl}/api/receipts?limit=${RECEIPT_PAGE_SIZE}&offset=${offset}&sort=${sortBy}`,
-                { credentials: 'include' },
             )
-            const payload = await response.json()
+            const payload = await response.json().catch(() => ({}))
 
             if (!response.ok) {
+                if (response.status === 429) {
+                    throw new Error(payload?.error || 'Too many requests. Please wait a moment.')
+                }
                 throw new Error(payload?.error || 'Unable to load receipts')
             }
 
@@ -304,13 +309,12 @@ function App() {
                 ? `${apiBaseUrl}/api/receipts/extract?force=true`
                 : `${apiBaseUrl}/api/receipts/extract`
 
-            const response = await fetch(url, {
+            const response = await fetchApi(apiBaseUrl, url, {
                 method: 'POST',
-                credentials: 'include',
                 body: formData,
             })
 
-            const payload = await response.json()
+            const payload = await response.json().catch(() => ({}))
 
             if (response.status === 409 && payload.is_duplicate) {
                 setDuplicatePrompt({
@@ -440,18 +444,23 @@ function App() {
         setIsAuthenticating(true)
 
         try {
-            const response = await fetch(`${apiBaseUrl}/api/auth/register`, {
+            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/auth/register`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
                 body: JSON.stringify({ email: regEmail, password: regPassword }),
             })
 
-            const payload = await response.json()
+            const payload = await response.json().catch(() => ({}))
             if (!response.ok || !payload?.success) {
+                if (response.status === 429) {
+                    throw new Error(payload?.error || 'Too many registration attempts. Please try again later.')
+                }
                 throw new Error(payload?.error || 'Registration failed')
             }
 
+            if (payload?.csrf_token) {
+                setCsrfToken(payload.csrf_token)
+            }
             setIsAuthorized(true)
             setCurrentUser(payload.user)
             if (payload.user) {
@@ -471,18 +480,23 @@ function App() {
         setIsAuthenticating(true)
 
         try {
-            const response = await fetch(`${apiBaseUrl}/api/auth/login`, {
+            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/auth/login`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
                 body: JSON.stringify({ email: regEmail, password: regPassword }),
             })
 
-            const payload = await response.json()
+            const payload = await response.json().catch(() => ({}))
             if (!response.ok || !payload?.success) {
+                if (response.status === 429) {
+                    throw new Error(payload?.error || 'Too many login attempts. Please wait a minute and try again.')
+                }
                 throw new Error(payload?.error || 'Invalid login details')
             }
 
+            if (payload?.csrf_token) {
+                setCsrfToken(payload.csrf_token)
+            }
             setIsAuthorized(true)
             setCurrentUser(payload.user)
             if (payload.user) {
@@ -498,14 +512,14 @@ function App() {
 
     async function handleLogout() {
         try {
-            await fetch(`${apiBaseUrl}/api/auth/logout`, {
+            await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/auth/logout`, {
                 method: 'POST',
-                credentials: 'include',
             })
         } catch {
             // ignore
         }
         clearItemsCache()
+        clearCsrfToken()
         await offlineDb.clearAuthSession()
         setIsAuthorized(false)
         setCurrentUser(null)
