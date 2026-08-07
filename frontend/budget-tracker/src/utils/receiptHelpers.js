@@ -45,19 +45,28 @@ export function normalizeCurrency(value) {
   return /^[A-Z]{3}$/.test(code) ? code : "EUR";
 }
 
+const numberFormattersCache = new Map();
+
 export function formatMoney(amount, currency = "EUR") {
   if (!Number.isFinite(amount)) {
     return "Unknown amount";
   }
 
+  const safeCurrency = normalizeCurrency(currency);
   try {
-    return new Intl.NumberFormat("en-GB", {
-      style: "currency",
-      currency: normalizeCurrency(currency),
-      maximumFractionDigits: 2,
-    }).format(amount);
+    if (!numberFormattersCache.has(safeCurrency)) {
+      numberFormattersCache.set(
+        safeCurrency,
+        new Intl.NumberFormat("en-GB", {
+          style: "currency",
+          currency: safeCurrency,
+          maximumFractionDigits: 2,
+        })
+      );
+    }
+    return numberFormattersCache.get(safeCurrency).format(amount);
   } catch {
-    return `${amount.toFixed(2)} ${normalizeCurrency(currency)}`;
+    return `${amount.toFixed(2)} ${safeCurrency}`;
   }
 }
 

@@ -31,7 +31,7 @@ function openDB() {
                 db.createObjectStore(STORES.TOP_ITEMS, { keyPath: 'key' })
             }
             if (!db.objectStoreNames.contains(STORES.SYNC_QUEUE)) {
-                db.createObjectStore(STORES.SYNC_QUEUE, { keyPath: 'id', autoIncrement: true })
+                db.createObjectStore(STORES.SYNC_QUEUE, { keyPath: 'id' })
             }
             if (!db.objectStoreNames.contains(STORES.IMAGES)) {
                 db.createObjectStore(STORES.IMAGES, { keyPath: 'id' })
@@ -60,8 +60,9 @@ export const offlineDb = {
             if (db) {
                 const tx = db.transaction(STORES.AUTH, 'readwrite')
                 tx.objectStore(STORES.AUTH).put(authRecord)
+            } else {
+                localStorage.setItem(LOCAL_STORAGE_KEYS.AUTH, JSON.stringify(authRecord))
             }
-            localStorage.setItem(LOCAL_STORAGE_KEYS.AUTH, JSON.stringify(authRecord))
         } catch (e) {
             console.error('Failed to save auth session locally', e)
         }
@@ -78,11 +79,12 @@ export const offlineDb = {
                     req.onerror = () => resolve(null)
                 })
                 if (res?.user) return res.user
-            }
-            const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.AUTH)
-            if (fallback) {
-                const parsed = JSON.parse(fallback)
-                return parsed?.user || null
+            } else {
+                const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.AUTH)
+                if (fallback) {
+                    const parsed = JSON.parse(fallback)
+                    return parsed?.user || null
+                }
             }
         } catch (e) {
             console.error('Failed to read local auth session', e)
@@ -96,8 +98,9 @@ export const offlineDb = {
             if (db) {
                 const tx = db.transaction(STORES.AUTH, 'readwrite')
                 tx.objectStore(STORES.AUTH).delete('current_user')
+            } else {
+                localStorage.removeItem(LOCAL_STORAGE_KEYS.AUTH)
             }
-            localStorage.removeItem(LOCAL_STORAGE_KEYS.AUTH)
         } catch (e) {
             console.error('Failed to clear auth session', e)
         }
@@ -114,8 +117,9 @@ export const offlineDb = {
                 receiptsList.forEach((item) => {
                     if (item && item.id) store.put(item)
                 })
+            } else {
+                localStorage.setItem(LOCAL_STORAGE_KEYS.RECEIPTS, JSON.stringify(receiptsList))
             }
-            localStorage.setItem(LOCAL_STORAGE_KEYS.RECEIPTS, JSON.stringify(receiptsList))
         } catch (e) {
             console.error('Failed to save receipts to offline DB', e)
         }
@@ -135,9 +139,10 @@ export const offlineDb = {
                     // Sort by receipt_date or created_at desc
                     return res.sort((a, b) => new Date(b.created_at || b.receipt_date || 0) - new Date(a.created_at || a.receipt_date || 0))
                 }
+            } else {
+                const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.RECEIPTS)
+                if (fallback) return JSON.parse(fallback)
             }
-            const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.RECEIPTS)
-            if (fallback) return JSON.parse(fallback)
         } catch (e) {
             console.error('Failed to get receipts from offline DB', e)
         }
@@ -151,15 +156,17 @@ export const offlineDb = {
             if (db) {
                 const tx = db.transaction(STORES.RECEIPTS, 'readwrite')
                 tx.objectStore(STORES.RECEIPTS).put(receipt)
-            }
-            const list = await this.getReceipts()
-            const existingIdx = list.findIndex((r) => r.id === receipt.id)
-            if (existingIdx >= 0) {
-                list[existingIdx] = receipt
             } else {
-                list.unshift(receipt)
+                const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.RECEIPTS)
+                const list = fallback ? JSON.parse(fallback) : []
+                const existingIdx = list.findIndex((r) => r.id === receipt.id)
+                if (existingIdx >= 0) {
+                    list[existingIdx] = receipt
+                } else {
+                    list.unshift(receipt)
+                }
+                localStorage.setItem(LOCAL_STORAGE_KEYS.RECEIPTS, JSON.stringify(list))
             }
-            localStorage.setItem(LOCAL_STORAGE_KEYS.RECEIPTS, JSON.stringify(list))
         } catch (e) {
             console.error('Failed to save single receipt offline', e)
         }
@@ -172,10 +179,14 @@ export const offlineDb = {
             if (db) {
                 const tx = db.transaction(STORES.RECEIPTS, 'readwrite')
                 tx.objectStore(STORES.RECEIPTS).delete(receiptId)
+            } else {
+                const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.RECEIPTS)
+                if (fallback) {
+                    const list = JSON.parse(fallback)
+                    const filtered = list.filter((r) => r.id !== receiptId)
+                    localStorage.setItem(LOCAL_STORAGE_KEYS.RECEIPTS, JSON.stringify(filtered))
+                }
             }
-            const list = await this.getReceipts()
-            const filtered = list.filter((r) => r.id !== receiptId)
-            localStorage.setItem(LOCAL_STORAGE_KEYS.RECEIPTS, JSON.stringify(filtered))
         } catch (e) {
             console.error('Failed to delete receipt offline', e)
         }

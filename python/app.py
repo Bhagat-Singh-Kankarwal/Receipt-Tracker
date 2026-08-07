@@ -4,6 +4,7 @@ import math
 import os
 import re
 import uuid
+import secrets
 from io import BytesIO
 from datetime import datetime, date, timezone
 from typing import Any
@@ -37,7 +38,8 @@ MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 DEFAULT_MODEL = "qwen/qwen3.6-27b"
 JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "75"))
 ALLOWED_ORIGIN = (os.getenv("ALLOWED_ORIGIN") or "").strip()
-SECRET_KEY = os.getenv("SECRET_KEY", "receipt-tracker-secret-key-2026")
+SECRET_KEY = os.getenv("SECRET_KEY")
+EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
@@ -54,7 +56,7 @@ if ALLOWED_ORIGIN:
         app,
         resources={r"/*": {"origins": [ALLOWED_ORIGIN]}},
         methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "X-Requested-With"],
         supports_credentials=True,
     )
 else:
@@ -334,16 +336,13 @@ def normalize_filename_to_jpg(filename: str) -> str:
 
 
 def compress_image_to_jpeg(image_bytes: bytes) -> bytes:
-    """Compresses image to JPEG while automatically processing EXIF orientation & auto portrait rotation."""
+    """Compresses image to JPEG while automatically processing EXIF orientation."""
     quality = max(30, min(JPEG_QUALITY, 95))
     input_buffer = BytesIO(image_bytes)
 
     try:
         with Image.open(input_buffer) as img:
             img = ImageOps.exif_transpose(img)
-
-            if img.width > img.height:
-                img = img.rotate(-90, expand=True)
 
             if img.mode in ("RGBA", "LA"):
                 background = Image.new("RGB", img.size, (255, 255, 255))
@@ -404,11 +403,12 @@ def check_authentication() -> Response | tuple[Any, int] | None:
         return None
 
     path = request.path or ""
-    if not path.startswith("/api/"):
+
+    # Exclude non-API routes and public auth endpoints
+    if path in ("/", "/health", "/api/auth/login", "/api/auth/register", "/api/auth/me"):
         return None
 
-    # Exclude public auth endpoints and health check
-    if path in ("/api/auth/login", "/api/auth/register", "/api/auth/me", "/health"):
+    if not path.startswith("/api/"):
         return None
 
     user = get_current_user()
@@ -444,11 +444,11 @@ def register() -> tuple[Any, int]:
     email = (payload.get("email") or "").strip().lower()
     password = payload.get("password") or ""
 
-    if not email or "@" not in email:
-        return jsonify({"error": "Valid email address is required."}), 400
+    if not email or not EMAIL_REGEX.match(email):
+        return jsonify({"error": "A valid email address is required."}), 400
 
-    if len(password) < 4:
-        return jsonify({"error": "Password must be at least 4 characters long."}), 400
+    if len(password) < 8:
+        return jsonify({"error": "Password must be at least 8 characters long."}), 400
 
     if User.query.filter_by(email=email).first():
         return jsonify({"error": "An account with this email already exists."}), 400
@@ -528,27 +528,30 @@ def extract_receipt() -> tuple[Any, int]:
             parsed_date = parse_date_string(extracted_date_str)
 
             if extracted_store and extracted_total:
-                existing_receipts = Receipt.query.filter_by(user_id=user.id).all()
-                for r in existing_receipts:
+                # Query target user receipts directly by receipt_date if available
+                query = Receipt.query.filter_by(user_id=user.id)
+                if parsed_date:
+                    query = query.filter_by(receipt_date=parsed_date)
+
+                recent_candidate_receipts = query.order_by(Receipt.id.desc()).limit(50).all()
+                for r in recent_candidate_receipts:
                     try:
                         r_data = json.loads(r.extracted_json or "{}")
                         r_store = (r_data.get("supermarket_name") or "").strip().lower()
                         r_total = (r_data.get("total") or "").strip()
-                        r_date = parse_date_string(r_data.get("date"))
 
                         if r_store == extracted_store and r_total == extracted_total:
-                            if (parsed_date and r_date and parsed_date == r_date) or not parsed_date or not r_date:
-                                return (
-                                    jsonify(
-                                        {
-                                            "error": f"Duplicate receipt detected for {extracted.get('supermarket_name')} ({extracted.get('total')}).",
-                                            "is_duplicate": True,
-                                            "existing_receipt_id": r.id,
-                                            "data": extracted,
-                                        }
-                                    ),
-                                    409,
-                                )
+                            return (
+                                jsonify(
+                                    {
+                                        "error": f"Duplicate receipt detected for {extracted.get('supermarket_name')} ({extracted.get('total')}).",
+                                        "is_duplicate": True,
+                                        "existing_receipt_id": r.id,
+                                        "data": extracted,
+                                    }
+                                ),
+                                409,
+                            )
                     except Exception:
                         continue
 
@@ -580,7 +583,6 @@ def extract_receipt() -> tuple[Any, int]:
                     "original_size_bytes": len(original_image_bytes),
                     "compressed_size_bytes": len(compressed_image_bytes),
                     "data": extracted,
-                    "raw": raw_text,
                 }
             ),
             200,
@@ -805,7 +807,8 @@ def search_items() -> tuple[Any, int]:
     ).filter(ReceiptItem.user_id == user.id)
 
     if query_str:
-        items_query = items_query.filter(ReceiptItem.item_name.ilike(f"%{query_str}%"))
+        escaped_query = query_str.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        items_query = items_query.filter(ReceiptItem.item_name.ilike(f"%{escaped_query}%", escape="\\"))
 
     if month_filter and re.match(r"^\d{4}-\d{2}$", month_filter):
         year, month = map(int, month_filter.split("-"))
@@ -914,6 +917,75 @@ def search_items() -> tuple[Any, int]:
         ),
         200,
     )
+
+
+@app.get("/api/dashboard/summary")
+def get_dashboard_summary() -> tuple[Any, int]:
+    """Computes total spend, average spend, top stores, and monthly spend breakdown across ALL user receipts."""
+    user = g.current_user
+    receipts = Receipt.query.filter_by(user_id=user.id).all()
+
+    total_receipts = len(receipts)
+    total_spend = 0.0
+    store_totals: dict[str, float] = {}
+    monthly_totals: dict[str, float] = {}
+    primary_currency = "EUR"
+
+    for r in receipts:
+        parsed_data = {}
+        try:
+            parsed_data = json.loads(r.extracted_json or "{}")
+        except Exception:
+            pass
+
+        if parsed_data.get("currency") and primary_currency == "EUR":
+            primary_currency = parsed_data.get("currency")
+
+        # Calculate amount from parsed_data or items
+        total_str = parsed_data.get("total")
+        amount = parse_price_amount(str(total_str) if total_str is not None else None)
+
+        if amount is None:
+            # Sum from receipt items if total unavailable
+            item_sum = sum(
+                float(it.price_amount) for it in r.items if it.price_amount is not None
+            )
+            amount = item_sum if item_sum > 0 else 0.0
+
+        total_spend += amount
+
+        store = (parsed_data.get("supermarket_name") or "Unknown Supermarket").strip() or "Unknown Supermarket"
+        store_totals[store] = store_totals.get(store, 0.0) + amount
+
+        trip_date = r.receipt_date or parse_date_string(parsed_data.get("date")) or (r.created_at.date() if r.created_at else None)
+        if trip_date:
+            month_key = trip_date.strftime("%Y-%m")
+            monthly_totals[month_key] = monthly_totals.get(month_key, 0.0) + amount
+
+    average_spend = total_spend / total_receipts if total_receipts > 0 else 0.0
+
+    top_stores = [
+        {"name": store, "value": round(val, 2)}
+        for store, val in sorted(store_totals.items(), key=lambda x: x[1], reverse=True)[:5]
+    ]
+
+    sorted_months = sorted(monthly_totals.items(), key=lambda x: x[0])
+    monthly_data = [
+        {"month": m, "value": round(v, 2)}
+        for m, v in sorted_months[-6:]
+    ]
+
+    return jsonify(
+        {
+            "currency": primary_currency,
+            "total_spend": round(total_spend, 2),
+            "average_spend": round(average_spend, 2),
+            "total_receipts": total_receipts,
+            "top_stores": top_stores,
+            "monthly_data": monthly_data,
+            "monthly_spend_by_month": {m: round(v, 2) for m, v in monthly_totals.items()},
+        }
+    ), 200
 
 
 @app.get("/api/dashboard/top-items")

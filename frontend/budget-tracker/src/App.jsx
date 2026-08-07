@@ -4,7 +4,7 @@ import AppHeader from './components/AppHeader'
 import Navbar from './components/Navbar'
 import DashboardPage from './pages/DashboardPage'
 import HomePage from './pages/HomePage'
-import ItemsPage from './pages/ItemsPage'
+import ItemsPage, { clearItemsCache } from './pages/ItemsPage'
 import ReceiptsPage from './pages/ReceiptsPage'
 import { cleanBaseUrl, monthLabel, normalizeCurrency, parseAmount, parseReceiptDate } from './utils/receiptHelpers'
 import { useOnlineStatus } from './utils/useOnlineStatus'
@@ -44,6 +44,7 @@ function App() {
 
     // Receipts state
     const [receipts, setReceipts] = useState([])
+    const [totalReceiptsCount, setTotalReceiptsCount] = useState(0)
     const [sortBy, setSortBy] = useState('date_desc')
     const [isLoadingReceipts, setIsLoadingReceipts] = useState(false)
     const [isLoadingMoreReceipts, setIsLoadingMoreReceipts] = useState(false)
@@ -204,6 +205,9 @@ function App() {
             const resolvedNextOffset =
                 typeof payload.next_offset === 'number' ? payload.next_offset : offset + nextReceipts.length
             const resolvedHasMore = Boolean(payload.has_more)
+            if (typeof payload.total === 'number') {
+                setTotalReceiptsCount(payload.total)
+            }
 
             if (append) {
                 setReceipts((currentValue) => {
@@ -501,6 +505,7 @@ function App() {
         } catch {
             // ignore
         }
+        clearItemsCache()
         await offlineDb.clearAuthSession()
         setIsAuthorized(false)
         setCurrentUser(null)
@@ -706,6 +711,7 @@ function App() {
                             element={
                                 <ReceiptsPage
                                     receipts={receipts}
+                                    totalReceiptsCount={totalReceiptsCount}
                                     isLoadingReceipts={isLoadingReceipts}
                                     isLoadingMoreReceipts={isLoadingMoreReceipts}
                                     hasMoreReceipts={hasMoreReceipts}

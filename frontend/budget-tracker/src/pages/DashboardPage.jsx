@@ -14,15 +14,52 @@ function formatMonthKey(key) {
     return new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' }).format(d)
 }
 
-function DashboardPage({ dashboard, apiBaseUrl }) {
+function DashboardPage({ dashboard: fallbackDashboard, apiBaseUrl }) {
     const monthlyChartCanvasRef = useRef(null)
     const storesChartCanvasRef = useRef(null)
 
     const monthlyChartInstanceRef = useRef(null)
     const storesChartInstanceRef = useRef(null)
 
+    const [summaryData, setSummaryData] = useState(null)
     const [topItems, setTopItems] = useState([])
     const [isLoadingTopItems, setIsLoadingTopItems] = useState(true)
+
+    // Fetch Full Dashboard Summary from Backend
+    useEffect(() => {
+        let isActive = true
+        async function fetchSummary() {
+            try {
+                if (!navigator.onLine) throw new Error('offline')
+                const res = await fetch(`${apiBaseUrl}/api/dashboard/summary`, { credentials: 'include' })
+                if (res.ok) {
+                    const data = await res.json()
+                    if (isActive) setSummaryData(data)
+                }
+            } catch {
+                // Ignore and use fallbackDashboard
+            }
+        }
+        void fetchSummary()
+        return () => { isActive = false }
+    }, [apiBaseUrl])
+
+    const dashboard = useMemo(() => {
+        if (!summaryData) return fallbackDashboard
+        return {
+            currency: summaryData.currency || fallbackDashboard.currency,
+            totalSpend: summaryData.total_spend ?? fallbackDashboard.totalSpend,
+            averageSpend: summaryData.average_spend ?? fallbackDashboard.averageSpend,
+            totalReceipts: summaryData.total_receipts ?? fallbackDashboard.totalReceipts,
+            topStores: summaryData.top_stores || fallbackDashboard.topStores,
+            monthlyData: (summaryData.monthly_data || []).map((entry) => ({
+                month: entry.month,
+                label: formatMonthKey(entry.month),
+                value: entry.value,
+            })),
+            monthlySpendByMonth: summaryData.monthly_spend_by_month || fallbackDashboard.monthlySpendByMonth,
+        }
+    }, [fallbackDashboard, summaryData])
 
     const availableMonthKeys = useMemo(() => {
         const keys = Object.keys(dashboard.monthlySpendByMonth || {}).filter((k) => /^\d{4}-\d{2}$/.test(k))

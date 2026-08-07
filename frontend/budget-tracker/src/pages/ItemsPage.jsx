@@ -7,6 +7,11 @@ import { offlineDb } from '../utils/offlineDb'
 const itemsCache = new Map()
 let cachedMonths = null
 
+export function clearItemsCache() {
+    itemsCache.clear()
+    cachedMonths = null
+}
+
 const ITEMS_PAGE_SIZE = 20
 
 function ItemsPage({ apiBaseUrl }) {

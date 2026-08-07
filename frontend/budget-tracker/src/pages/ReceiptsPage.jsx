@@ -147,6 +147,7 @@ function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
 
 function ReceiptsPage({
     receipts,
+    totalReceiptsCount,
     isLoadingReceipts,
     isLoadingMoreReceipts,
     hasMoreReceipts,
@@ -362,7 +363,7 @@ function ReceiptsPage({
                     <div>
                         <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">Receipt Ledger</p>
                         <h2 className="mt-0.5 font-headline text-2xl leading-tight text-ink sm:text-3xl">
-                            All Receipts ({receipts.length})
+                            All Receipts ({totalReceiptsCount || receipts.length})
                         </h2>
                     </div>
 
