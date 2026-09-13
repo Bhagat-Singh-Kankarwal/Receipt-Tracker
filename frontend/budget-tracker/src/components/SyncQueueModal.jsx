@@ -56,7 +56,7 @@ export default function SyncQueueModal({ isOpen, onClose, apiBaseUrl, onSyncSucc
     function formatTime(timestamp) {
         if (!timestamp) return ''
         const date = new Date(timestamp)
-        return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        return isNaN(date.getTime()) ? '' : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     }
 
     return (
@@ -90,7 +90,7 @@ export default function SyncQueueModal({ isOpen, onClose, apiBaseUrl, onSyncSucc
                             No pending actions!
                         </div>
                     ) : (
-                        pendingActions.map((action) => {
+                        pendingActions.filter(Boolean).map((action) => {
                             const isUpload = action.type === 'UPLOAD_RECEIPT'
                             const isPatch = action.type === 'PATCH_RECEIPT'
                             const isDelete = action.type === 'DELETE_RECEIPT'
@@ -153,7 +153,7 @@ export default function SyncQueueModal({ isOpen, onClose, apiBaseUrl, onSyncSucc
                             type="button"
                             onClick={handleSyncNow}
                             disabled={isSyncing || pendingActions.length === 0}
-                            className="inline-flex items-center gap-2 rounded-xl border border-primary bg-primary px-5 py-2.5 text-xs font-bold text-white shadow-md transition hover:bg-primary-hover disabled:cursor-not-allowed disabled:opacity-50"
+                            className="inline-flex items-center gap-2 rounded-xl border border-primary bg-primary px-5 py-2.5 text-xs font-bold text-white shadow-md transition hover:bg-primary-deep disabled:cursor-not-allowed disabled:opacity-50"
                         >
                             {isSyncing ? (
                                 <span>Syncing...</span>

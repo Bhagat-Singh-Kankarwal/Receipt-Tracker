@@ -1,5 +1,5 @@
 // Service Worker for Receipt Tracker Offline PWA Shell
-const CACHE_NAME = 'receipt-tracker-v1'
+const CACHE_NAME = 'receipt-tracker-v2'
 const STATIC_ASSETS = [
     '/',
     '/index.html',
@@ -31,7 +31,7 @@ self.addEventListener('activate', (event) => {
 })
 
 self.addEventListener('fetch', (event) => {
-    // Only cache GET requests
+    // Only handle GET requests
     if (event.request.method !== 'GET') return
 
     const url = new URL(event.request.url)
@@ -41,7 +41,26 @@ self.addEventListener('fetch', (event) => {
         return
     }
 
-    // Network-first with cache fallback strategy for assets
+    // Cache-first strategy for hashed static assets (/assets/*)
+    if (url.pathname.startsWith('/assets/')) {
+        event.respondWith(
+            caches.match(event.request).then((cachedResponse) => {
+                if (cachedResponse) {
+                    return cachedResponse
+                }
+                return fetch(event.request).then((networkResponse) => {
+                    if (networkResponse && networkResponse.status === 200) {
+                        const responseClone = networkResponse.clone()
+                        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone))
+                    }
+                    return networkResponse
+                })
+            })
+        )
+        return
+    }
+
+    // Network-first with cache fallback for HTML pages and shell resources
     event.respondWith(
         fetch(event.request)
             .then((networkResponse) => {

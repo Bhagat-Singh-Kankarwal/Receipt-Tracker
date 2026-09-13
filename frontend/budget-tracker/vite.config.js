@@ -8,12 +8,33 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://localhost:5000/',
+        target: 'http://localhost:5000',
         changeOrigin: true,
       },
       '/health': {
-        target: 'http://localhost:5000/',
+        target: 'http://localhost:5000',
         changeOrigin: true,
+      },
+    },
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/chart.js')) {
+            return 'vendor-charts'
+          }
+          if (
+            id.includes('node_modules/react') ||
+            id.includes('node_modules/react-dom') ||
+            id.includes('node_modules/react-router-dom')
+          ) {
+            return 'vendor-react'
+          }
+          if (id.includes('node_modules/sonner')) {
+            return 'vendor-toast'
+          }
+        },
       },
     },
   },

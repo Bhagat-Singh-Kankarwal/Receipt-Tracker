@@ -1,24 +1,16 @@
-import { useCallback, useEffect, useState } from 'react'
-import { formatMoney, normalizeCurrency } from '../utils/receiptHelpers'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { formatMoney, normalizeCurrency, parseAmount } from '../utils/receiptHelpers'
 import { offlineDb } from '../utils/offlineDb'
 import { fetchApi } from '../utils/fetchApi'
-
-
-// In-memory cache across tab switches for instant tab loading
-const itemsCache = new Map()
-let cachedMonths = null
-
-export function clearItemsCache() {
-    itemsCache.clear()
-    cachedMonths = null
-}
+import { itemsCache, itemsMonthsCache } from '../utils/itemsCache'
 
 const ITEMS_PAGE_SIZE = 20
 
 function ItemsPage({ apiBaseUrl }) {
     const [query, setQuery] = useState('')
     const [selectedMonth, setSelectedMonth] = useState('')
-    const [availableMonths, setAvailableMonths] = useState(() => cachedMonths || [])
+    const [availableMonths, setAvailableMonths] = useState(() => itemsMonthsCache.current || [])
+    const abortControllerRef = useRef(null)
 
     const cacheKey = `${query.trim().toLowerCase()}:${selectedMonth}`
     const cachedEntry = itemsCache.get(cacheKey)
@@ -39,7 +31,7 @@ function ItemsPage({ apiBaseUrl }) {
             if (response.ok) {
                 const data = await response.json()
                 const months = data.months || []
-                cachedMonths = months
+                itemsMonthsCache.current = months
                 setAvailableMonths(months)
                 return
             }
@@ -57,7 +49,7 @@ function ItemsPage({ apiBaseUrl }) {
                     if (/^\d{4}-\d{2}$/.test(m)) monthsSet.add(m)
                 })
                 const months = Array.from(monthsSet).sort().reverse()
-                cachedMonths = months
+                itemsMonthsCache.current = months
                 setAvailableMonths(months)
             }
         } catch {
@@ -75,6 +67,15 @@ function ItemsPage({ apiBaseUrl }) {
         }
         setError('')
 
+        // Cancel previous pending search query to prevent race conditions
+        if (!append) {
+            if (abortControllerRef.current) {
+                abortControllerRef.current.abort()
+            }
+            abortControllerRef.current = new AbortController()
+        }
+        const signal = abortControllerRef.current?.signal
+
         try {
             if (!navigator.onLine) throw new Error('offline')
             const params = new URLSearchParams()
@@ -84,7 +85,11 @@ function ItemsPage({ apiBaseUrl }) {
             params.set('limit', String(ITEMS_PAGE_SIZE))
             params.set('offset', String(offset))
 
-            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/items/search?${params.toString()}`)
+            const response = await fetchApi(
+                apiBaseUrl,
+                `${apiBaseUrl}/api/items/search?${params.toString()}`,
+                { signal }
+            )
 
             const payload = await response.json()
             if (!response.ok) {
@@ -107,16 +112,48 @@ function ItemsPage({ apiBaseUrl }) {
                 const key = `${trimmed.toLowerCase()}:${selectedMonth}`
                 itemsCache.set(key, { items: nextItems, stats: nextStats })
                 setItemsData(nextItems)
+
+                // Persist default (unfiltered) view to IndexedDB for instant offline loading
+                if (!trimmed && !selectedMonth) {
+                    void offlineDb.saveItemsSummary({
+                        items: nextItems,
+                        stats: nextStats,
+                        hasMore: resolvedHasMore,
+                        nextOffset: resolvedNextOffset,
+                    })
+                }
             }
 
             setSummaryStats(nextStats)
             setHasMoreItems(resolvedHasMore)
             setNextItemsOffset(resolvedNextOffset)
         } catch (err) {
-            // Offline fallback: aggregate item summary from locally-cached receipts
+            if (err.name === 'AbortError' || signal?.aborted) {
+                return
+            }
+
+            const trimmed = query.trim().toLowerCase()
+
+            // 1. If viewing default view offline, try loading saved items summary from IndexedDB first
+            if (!trimmed && !selectedMonth && !append) {
+                try {
+                    const cachedSaved = await offlineDb.getItemsSummary()
+                    if (cachedSaved && Array.isArray(cachedSaved.items) && cachedSaved.items.length > 0) {
+                        setItemsData(cachedSaved.items)
+                        setSummaryStats(cachedSaved.stats || { totalRecords: 0, totalUnique: 0, totalSpend: 0 })
+                        setHasMoreItems(Boolean(cachedSaved.hasMore))
+                        setNextItemsOffset(cachedSaved.nextOffset || cachedSaved.items.length)
+                        setError('')
+                        return
+                    }
+                } catch {
+                    // Fall through to dynamic recalculation
+                }
+            }
+
+            // 2. Offline dynamic calculation: aggregate item summary from locally-cached receipts
             const localReceipts = await offlineDb.getReceipts()
             if (localReceipts && localReceipts.length > 0) {
-                const trimmed = query.trim().toLowerCase()
                 // Map keyed by item name; values match the API item shape
                 const aggregated = new Map()
 
@@ -125,18 +162,27 @@ function ItemsPage({ apiBaseUrl }) {
                     const rMonth = String(rDate).slice(0, 7)
                     if (selectedMonth && rMonth !== selectedMonth) return
 
-                    const items = r.data?.items || []
-                    const store = r.data?.supermarket_name || 'Unknown'
-                    const currency = r.data?.currency || 'EUR'
+                    // Check both normalized r.items (from ReceiptItem DB rows) and raw r.data.items
+                    const items = Array.isArray(r.items) && r.items.length > 0
+                        ? r.items
+                        : (Array.isArray(r.data?.items) ? r.data.items : [])
+
+                    const store = r.supermarket_name || r.data?.supermarket_name || 'Unknown'
+                    const currency = normalizeCurrency(r.currency || r.data?.currency || 'EUR')
 
                     items.forEach((it) => {
-                        const itemName = String(it.item || '').trim()
+                        const itemName = String(it.item_name || it.item || '').trim()
                         if (!itemName) return
                         if (trimmed && !itemName.toLowerCase().includes(trimmed)) return
 
-                        // Parse price — it's stored as a raw string by the LLM
-                        const rawPrice = String(it.price || '')
-                        const priceNum = parseFloat(rawPrice.replace(/[^\d.,-]/g, '').replace(',', '.')) || null
+                        // Parse price
+                        let priceNum = typeof it.price_amount === 'number' && Number.isFinite(it.price_amount)
+                            ? it.price_amount
+                            : parseAmount(it.price ?? it.price_raw)
+
+                        if (!Number.isFinite(priceNum)) {
+                            priceNum = null
+                        }
 
                         if (!aggregated.has(itemName)) {
                             aggregated.set(itemName, {
@@ -160,7 +206,7 @@ function ItemsPage({ apiBaseUrl }) {
                             receipt_id: r.id,
                             supermarket: store,
                             currency,
-                            price_raw: it.price || null,
+                            price_raw: it.price_raw || it.price || null,
                             price_amount: priceNum,
                             date: String(rDate).slice(0, 10) || null,
                         })
@@ -184,7 +230,21 @@ function ItemsPage({ apiBaseUrl }) {
                     })
                     .sort((a, b) => b.total_spent - a.total_spent)
 
-                const totalSpend = itemsList.reduce((acc, curr) => acc + curr.total_spent, 0)
+                // Calculate total spend: when unfiltered, match receipt total_amount sum exactly
+                let totalSpend = 0
+                if (!trimmed && !selectedMonth) {
+                    totalSpend = Math.round(
+                        localReceipts.reduce((acc, r) => {
+                            const val = typeof r.total_amount === 'number' && !Number.isNaN(r.total_amount)
+                                ? r.total_amount
+                                : parseAmount(r?.data?.total) || 0
+                            return acc + val
+                        }, 0) * 100
+                    ) / 100
+                } else {
+                    totalSpend = Math.round(itemsList.reduce((acc, curr) => acc + curr.total_spent, 0) * 100) / 100
+                }
+
                 const totalRecords = itemsList.reduce((acc, curr) => acc + curr.count, 0)
 
                 const localStats = {
@@ -243,9 +303,14 @@ function ItemsPage({ apiBaseUrl }) {
 
         const timer = setTimeout(() => {
             void searchItems({ isSilent: false })
-        }, 150)
+        }, 250)
 
-        return () => clearTimeout(timer)
+        return () => {
+            clearTimeout(timer)
+            if (abortControllerRef.current) {
+                abortControllerRef.current.abort()
+            }
+        }
     }, [searchItems, query, selectedMonth])
 
     return (
@@ -352,9 +417,9 @@ function ItemsPage({ apiBaseUrl }) {
                             >
                                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                                     <div>
-                                        <div className="flex items-center gap-2">
-                                            <h3 className="text-lg font-bold text-ink">{item.item_name}</h3>
-                                            <span className="rounded-full border border-line bg-surface px-2.5 py-0.5 text-xs font-semibold text-muted">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <h3 className="text-lg font-bold leading-snug text-ink">{item.item_name}</h3>
+                                            <span className="inline-flex shrink-0 whitespace-nowrap rounded-full border border-line bg-surface px-2.5 py-0.5 text-xs font-semibold text-muted">
                                                 {item.count} {item.count === 1 ? 'purchase' : 'purchases'}
                                             </span>
                                         </div>

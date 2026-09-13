@@ -168,6 +168,7 @@ function ReceiptsPage({
     const [deletingReceiptId, setDeletingReceiptId] = useState(null)
     const [deleteError, setDeleteError] = useState('')
     const [deleteErrorReceiptId, setDeleteErrorReceiptId] = useState(null)
+    const prefetchedIdsRef = useRef(new Set())
 
     function startEditing(receipt) {
         const items = Array.isArray(receipt?.data?.items) ? receipt.data.items : []
@@ -329,7 +330,7 @@ function ReceiptsPage({
 
             void offlineDb.deleteReceiptImage(receipt.id)
             onReceiptDeleted(receipt.id)
-        } catch (requestError) {
+        } catch {
             // Offline fallback: enqueue delete action and update local state
             await offlineDb.enqueueAction({
                 type: 'DELETE_RECEIPT',
@@ -346,27 +347,39 @@ function ReceiptsPage({
         }
     }
 
-    // Background image pre-caching for top receipts when online
+    // Background image pre-caching for top receipts when online (deduplicated)
     useEffect(() => {
         if (typeof navigator !== 'undefined' && !navigator.onLine) return
         if (!Array.isArray(receipts) || receipts.length === 0) return
 
+        const abortController = new AbortController()
         const topReceipts = receipts.slice(0, 5)
-        topReceipts.forEach(async (r) => {
-            if (!r || !r.id) return
-            try {
-                const existing = await offlineDb.getReceiptImage(r.id)
-                if (!existing) {
-                    const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/${r.id}/image`)
-                    if (response.ok) {
-                        const blob = await response.blob()
-                        void offlineDb.saveReceiptImage(r.id, blob)
+
+        for (const r of topReceipts) {
+            if (!r?.id || prefetchedIdsRef.current.has(r.id)) continue
+            prefetchedIdsRef.current.add(r.id)
+
+            void (async () => {
+                try {
+                    const existing = await offlineDb.getReceiptImage(r.id)
+                    if (!existing && !abortController.signal.aborted) {
+                        const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/receipts/${r.id}/image`, {
+                            signal: abortController.signal,
+                        })
+                        if (response.ok && !abortController.signal.aborted) {
+                            const blob = await response.blob()
+                            void offlineDb.saveReceiptImage(r.id, blob)
+                        }
                     }
+                } catch {
+                    // Non-critical background prefetch catch
                 }
-            } catch {
-                // Non-critical background prefetch catch
-            }
-        })
+            })()
+        }
+
+        return () => {
+            abortController.abort()
+        }
     }, [apiBaseUrl, receipts])
 
     return (

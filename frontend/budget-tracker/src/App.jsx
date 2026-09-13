@@ -2,43 +2,49 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import AppHeader from './components/AppHeader'
 import Navbar from './components/Navbar'
-import DashboardPage from './pages/DashboardPage'
 import HomePage from './pages/HomePage'
-import ItemsPage, { clearItemsCache } from './pages/ItemsPage'
+import DashboardPage from './pages/DashboardPage'
 import ReceiptsPage from './pages/ReceiptsPage'
-import { cleanBaseUrl, monthLabel, normalizeCurrency, parseAmount, parseReceiptDate } from './utils/receiptHelpers'
+import ItemsPage from './pages/ItemsPage'
+import SyncQueueModal from './components/SyncQueueModal'
+import { cleanBaseUrl } from './utils/receiptHelpers'
 import { useOnlineStatus } from './utils/useOnlineStatus'
 import { offlineDb } from './utils/offlineDb'
 import { flushSyncQueue, subscribeToSyncQueue } from './utils/syncQueue'
-import SyncQueueModal from './components/SyncQueueModal'
 import SyncQueueWidget from './components/SyncQueueWidget'
 import { Toaster, toast } from 'sonner'
-import { clearCsrfToken, fetchApi, setCsrfToken } from './utils/fetchApi'
-
+import { fetchApi } from './utils/fetchApi'
+import { AuthProvider, useAuth } from './context/AuthContext'
 
 const DEFAULT_BASE_URL =
     import.meta.env.VITE_API_BASE_URL ||
     (import.meta.env.DEV ? '' : 'https://receipt-flask.indiamv.com')
 const RECEIPT_PAGE_SIZE = 20
 
-function App() {
+function BudgetTrackerContent({ apiBaseUrl }) {
     const isOnline = useOnlineStatus()
+    const {
+        currentUser,
+        isAuthorized,
+        isRestoringSession,
+        isAuthenticating,
+        authError,
+        setAuthError,
+        login,
+        register,
+        logout,
+    } = useAuth()
+
     const [health, setHealth] = useState({ status: 'idle', text: 'Not checked yet' })
-    const [isAuthenticating, setIsAuthenticating] = useState(false)
-    const [authError, setAuthError] = useState('')
-    const [isAuthorized, setIsAuthorized] = useState(false)
-    const [isRestoringSession, setIsRestoringSession] = useState(true)
 
     // Login vs Register state
     const [authMode, setAuthMode] = useState('login') // 'login' | 'register'
     const [regEmail, setRegEmail] = useState('')
     const [regPassword, setRegPassword] = useState('')
-    const [currentUser, setCurrentUser] = useState(null)
 
     const [file, setFile] = useState(null)
     const [uploadQueue, setUploadQueue] = useState([])
     const [activeUpload, setActiveUpload] = useState(null)
-    const [error, setError] = useState('')
 
     const [pendingQueueCount, setPendingQueueCount] = useState(0)
     const [isQueueModalOpen, setIsQueueModalOpen] = useState(false)
@@ -52,120 +58,7 @@ function App() {
     const [hasMoreReceipts, setHasMoreReceipts] = useState(false)
     const [nextReceiptsOffset, setNextReceiptsOffset] = useState(0)
     const [selectedReceiptId, setSelectedReceiptId] = useState(null)
-
-    const apiBaseUrl = useMemo(() => cleanBaseUrl(DEFAULT_BASE_URL), [])
-
-    useEffect(() => {
-        let isActive = true
-
-        async function restoreSession() {
-            try {
-                const meRes = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/auth/me`)
-
-                if (meRes.ok) {
-                    const meData = await meRes.json().catch(() => ({}))
-                    if (meData.authenticated && isActive) {
-                        if (meData.csrf_token) {
-                            setCsrfToken(meData.csrf_token)
-                        }
-                        setIsAuthorized(true)
-                        setCurrentUser(meData.user || null)
-                        setAuthError('')
-                        if (meData.user) {
-                            void offlineDb.saveAuthSession(meData.user)
-                        }
-                        return
-                    }
-                }
-
-                if (isActive) {
-                    setIsAuthorized(false)
-                    setCurrentUser(null)
-                }
-            } catch {
-                // Offline fallback: try reading cached user session from IndexedDB/LocalStorage
-                const cachedUser = await offlineDb.getAuthSession()
-                if (cachedUser && isActive) {
-                    setIsAuthorized(true)
-                    setCurrentUser(cachedUser)
-                    setAuthError('')
-                    toast.info('Restored cached offline session.')
-                    return
-                }
-                if (isActive) {
-                    setIsAuthorized(false)
-                    setCurrentUser(null)
-                }
-            } finally {
-                if (isActive) {
-                    setIsRestoringSession(false)
-                }
-            }
-        }
-
-        void restoreSession()
-
-        return () => {
-            isActive = false
-        }
-    }, [apiBaseUrl])
-
-    const dashboard = useMemo(() => {
-        const monthlyTotals = new Map()
-        const storeTotals = new Map()
-
-        let totalSpend = 0
-
-        receipts.forEach((receipt) => {
-            const data = receipt.data || {}
-            const amount = parseAmount(data.total)
-            const store = (data.supermarket_name || 'Unknown supermarket').trim() || 'Unknown supermarket'
-            const dateSource = receipt.receipt_date || data.date || receipt.created_at
-            const parsedDate = parseReceiptDate(dateSource)
-            const monthKey = !parsedDate
-                ? 'Unknown'
-                : `${parsedDate.getFullYear()}-${String(parsedDate.getMonth() + 1).padStart(2, '0')}`
-
-            if (!Number.isFinite(amount)) {
-                return
-            }
-
-            totalSpend += amount
-            monthlyTotals.set(monthKey, (monthlyTotals.get(monthKey) || 0) + amount)
-            storeTotals.set(store, (storeTotals.get(store) || 0) + amount)
-        })
-
-        const currency = normalizeCurrency(receipts.find((entry) => entry?.data?.currency)?.data?.currency)
-        const averageSpend = receipts.length > 0 ? totalSpend / receipts.length : 0
-        const topStores = Array.from(storeTotals.entries())
-            .sort((a, b) => b[1] - a[1])
-            .slice(0, 4)
-            .map(([name, value]) => ({ name, value }))
-
-        const allMonthlyData = Array.from(monthlyTotals.entries())
-            .sort((a, b) => a[0].localeCompare(b[0]))
-            .filter(([month]) => /^\d{4}-\d{2}$/.test(month))
-
-        const monthlyData = allMonthlyData
-            .slice(-6)
-            .map(([month, value]) => ({
-                month,
-                label: monthLabel(month),
-                value,
-            }))
-
-        const monthlySpendByMonth = Object.fromEntries(allMonthlyData)
-
-        return {
-            currency,
-            totalSpend,
-            averageSpend,
-            totalReceipts: receipts.length,
-            topStores,
-            monthlyData,
-            monthlySpendByMonth,
-        }
-    }, [receipts])
+    const [duplicatePrompt, setDuplicatePrompt] = useState(null)
 
     const checkHealth = useCallback(async () => {
         try {
@@ -184,7 +77,6 @@ function App() {
     }, [apiBaseUrl])
 
     const loadReceipts = useCallback(async ({ append = false, offset = 0 } = {}) => {
-        setError('')
         if (append) {
             setIsLoadingMoreReceipts(true)
         } else {
@@ -236,13 +128,12 @@ function App() {
             setHasMoreReceipts(resolvedHasMore)
             setNextReceiptsOffset(resolvedNextOffset)
         } catch (requestError) {
-            // Offline fallback: load cached receipts from IndexedDB/LocalStorage
+            // Offline fallback: load cached receipts from IndexedDB
             const cached = await offlineDb.getReceipts()
             if (cached && cached.length > 0) {
                 setReceipts(cached)
-                setError('')
             } else {
-                setError(requestError.message || 'Unable to load receipts')
+                toast.error(requestError.message || 'Unable to load receipts')
             }
         } finally {
             if (append) {
@@ -286,15 +177,32 @@ function App() {
         await offlineDb.deleteSingleReceipt(deletedReceiptId)
     }, [])
 
+    const syncAllReceiptsOffline = useCallback(async () => {
+        if (!navigator.onLine || !isAuthorized) return
+        try {
+            const fullRes = await fetchApi(
+                apiBaseUrl,
+                `${apiBaseUrl}/api/receipts?limit=500&offset=0&sort=date_desc`,
+            )
+            if (fullRes.ok) {
+                const fullPayload = await fullRes.json()
+                if (Array.isArray(fullPayload.receipts)) {
+                    await offlineDb.saveReceipts(fullPayload.receipts)
+                }
+            }
+        } catch {
+            // Non-critical background sync
+        }
+    }, [apiBaseUrl, isAuthorized])
+
     useEffect(() => {
         if (!isAuthorized) {
             return
         }
         void checkHealth()
         void refreshReceipts()
-    }, [checkHealth, isAuthorized, refreshReceipts, sortBy])
-
-    const [duplicatePrompt, setDuplicatePrompt] = useState(null)
+        void syncAllReceiptsOffline()
+    }, [checkHealth, isAuthorized, refreshReceipts, sortBy, syncAllReceiptsOffline])
 
     const processUpload = useCallback(async (queuedUpload, force = false) => {
         setActiveUpload({ id: queuedUpload.id, fileName: queuedUpload.file.name })
@@ -357,7 +265,6 @@ function App() {
                 }
             } else {
                 const message = requestError.message || `Upload failed for ${queuedUpload.file.name}`
-                setError(message)
                 toast.error(message, {
                     style: {
                         background: '#FFF1F2',
@@ -390,7 +297,6 @@ function App() {
 
         if (!file) {
             const message = 'Please choose an image file before uploading.'
-            setError(message)
             toast.error(message, {
                 style: {
                     background: '#FFF1F2',
@@ -400,8 +306,6 @@ function App() {
             })
             return
         }
-
-        setError('')
 
         if (!isOnline) {
             const selectedFile = file
@@ -440,89 +344,12 @@ function App() {
 
     async function handleRegister(event) {
         event.preventDefault()
-        setAuthError('')
-        setIsAuthenticating(true)
-
-        try {
-            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/auth/register`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email: regEmail, password: regPassword }),
-            })
-
-            const payload = await response.json().catch(() => ({}))
-            if (!response.ok || !payload?.success) {
-                if (response.status === 429) {
-                    throw new Error(payload?.error || 'Too many registration attempts. Please try again later.')
-                }
-                throw new Error(payload?.error || 'Registration failed')
-            }
-
-            if (payload?.csrf_token) {
-                setCsrfToken(payload.csrf_token)
-            }
-            setIsAuthorized(true)
-            setCurrentUser(payload.user)
-            if (payload.user) {
-                void offlineDb.saveAuthSession(payload.user)
-            }
-            toast.success('Account created successfully!')
-        } catch (err) {
-            setAuthError(err.message || 'Registration failed')
-        } finally {
-            setIsAuthenticating(false)
-        }
+        await register(regEmail, regPassword)
     }
 
     async function handleUserLogin(event) {
         event.preventDefault()
-        setAuthError('')
-        setIsAuthenticating(true)
-
-        try {
-            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/auth/login`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email: regEmail, password: regPassword }),
-            })
-
-            const payload = await response.json().catch(() => ({}))
-            if (!response.ok || !payload?.success) {
-                if (response.status === 429) {
-                    throw new Error(payload?.error || 'Too many login attempts. Please wait a minute and try again.')
-                }
-                throw new Error(payload?.error || 'Invalid login details')
-            }
-
-            if (payload?.csrf_token) {
-                setCsrfToken(payload.csrf_token)
-            }
-            setIsAuthorized(true)
-            setCurrentUser(payload.user)
-            if (payload.user) {
-                void offlineDb.saveAuthSession(payload.user)
-            }
-            toast.success('Welcome back!')
-        } catch (err) {
-            setAuthError(err.message || 'Login failed')
-        } finally {
-            setIsAuthenticating(false)
-        }
-    }
-
-    async function handleLogout() {
-        try {
-            await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/auth/logout`, {
-                method: 'POST',
-            })
-        } catch {
-            // ignore
-        }
-        clearItemsCache()
-        clearCsrfToken()
-        await offlineDb.clearAuthSession()
-        setIsAuthorized(false)
-        setCurrentUser(null)
+        await login(regEmail, regPassword)
     }
 
     const updateQueueCount = useCallback(async () => {
@@ -536,13 +363,16 @@ function App() {
         return () => unsubscribe()
     }, [updateQueueCount])
 
+    // Trigger sync on network restoration or when actions are queued while online
     useEffect(() => {
-        if (isOnline && isAuthorized) {
-            void flushSyncQueue(apiBaseUrl).then(() => {
-                void refreshReceipts()
-            })
-        }
+        if (!isOnline || !isAuthorized || pendingQueueCount === 0) return
 
+        void flushSyncQueue(apiBaseUrl).then(() => {
+            void refreshReceipts()
+        })
+    }, [apiBaseUrl, isAuthorized, isOnline, pendingQueueCount, refreshReceipts])
+
+    useEffect(() => {
         function handleOnlineEvent() {
             if (isAuthorized) {
                 toast.info('Network connection restored. Auto-syncing pending actions...')
@@ -554,20 +384,7 @@ function App() {
 
         window.addEventListener('online', handleOnlineEvent)
         return () => window.removeEventListener('online', handleOnlineEvent)
-    }, [apiBaseUrl, isAuthorized, isOnline, refreshReceipts])
-
-    // Background auto-sync polling whenever items are queued and device is online
-    useEffect(() => {
-        if (!isOnline || !isAuthorized || pendingQueueCount === 0) return
-
-        const timer = setInterval(() => {
-            void flushSyncQueue(apiBaseUrl).then(() => {
-                void refreshReceipts()
-            })
-        }, 5000)
-
-        return () => clearInterval(timer)
-    }, [apiBaseUrl, isAuthorized, isOnline, pendingQueueCount, refreshReceipts])
+    }, [apiBaseUrl, isAuthorized, refreshReceipts])
 
     if (isRestoringSession) {
         return (
@@ -598,14 +415,20 @@ function App() {
                             <div className="mb-5 flex justify-center gap-6 border-b border-line pb-3">
                                 <button
                                     type="button"
-                                    onClick={() => setAuthMode('login')}
+                                    onClick={() => {
+                                        setAuthError('')
+                                        setAuthMode('login')
+                                    }}
                                     className={`text-base font-bold tracking-wide transition ${authMode === 'login' ? 'border-b-2 border-primary text-primary pb-1' : 'text-muted hover:text-ink'}`}
                                 >
                                     Log In
                                 </button>
                                 <button
                                     type="button"
-                                    onClick={() => setAuthMode('register')}
+                                    onClick={() => {
+                                        setAuthError('')
+                                        setAuthMode('register')
+                                    }}
                                     className={`text-base font-bold tracking-wide transition ${authMode === 'register' ? 'border-b-2 border-primary text-primary pb-1' : 'text-muted hover:text-ink'}`}
                                 >
                                     Register
@@ -698,7 +521,7 @@ function App() {
                     <AppHeader
                         health={health}
                         currentUser={currentUser}
-                        onLogout={handleLogout}
+                        onLogout={logout}
                         isOnline={isOnline}
                         pendingQueueCount={pendingQueueCount}
                         onOpenQueueModal={() => setIsQueueModalOpen(true)}
@@ -753,19 +576,12 @@ function App() {
                             path="/dashboard"
                             element={
                                 <DashboardPage
-                                    dashboard={dashboard}
                                     apiBaseUrl={apiBaseUrl}
                                 />
                             }
                         />
                         <Route path="*" element={<Navigate to="/home" replace />} />
                     </Routes>
-
-                    {error ? (
-                        <p className="mt-6 rounded-2xl border border-rose-300/70 bg-rose-100/80 px-4 py-3 text-sm font-semibold text-rose-900 shadow-card">
-                            {error}
-                        </p>
-                    ) : null}
                 </div>
             </main>
 
@@ -812,14 +628,24 @@ function App() {
                 onClick={() => setIsQueueModalOpen(true)}
             />
 
-            <SyncQueueModal
-                isOpen={isQueueModalOpen}
-                onClose={() => setIsQueueModalOpen(false)}
-                apiBaseUrl={apiBaseUrl}
-                onSyncSuccess={refreshReceipts}
-            />
+            {isQueueModalOpen ? (
+                <SyncQueueModal
+                    isOpen={isQueueModalOpen}
+                    onClose={() => setIsQueueModalOpen(false)}
+                    apiBaseUrl={apiBaseUrl}
+                    onSyncSuccess={refreshReceipts}
+                />
+            ) : null}
         </div>
     )
 }
 
-export default App
+export default function App() {
+    const apiBaseUrl = useMemo(() => cleanBaseUrl(DEFAULT_BASE_URL), [])
+
+    return (
+        <AuthProvider apiBaseUrl={apiBaseUrl}>
+            <BudgetTrackerContent apiBaseUrl={apiBaseUrl} />
+        </AuthProvider>
+    )
+}

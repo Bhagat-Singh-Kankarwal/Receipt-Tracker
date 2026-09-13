@@ -27,6 +27,7 @@ from flask_jwt_extended import (
 )
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
+from sqlalchemy import event, func, desc, text
 from flask_sqlalchemy import SQLAlchemy
 from groq import Groq, RateLimitError
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -43,6 +44,7 @@ Constraints:
 3. Maintain item ordering as listed on the receipt.
 4. Keep original currency symbols or standard 3-letter codes if present (e.g., "$", "EUR", "USD").
 5. IMPORTANT: Omit any leading article numbers, PLU codes, or numerical product IDs that appear before the item name. For example, for '740676 Chips Orient./Pep.', extract item as 'Chips Orient./Pep.'.
+6. IMPORTANT: Always capture all discounts, vouchers, coupons, savings deductions, and bottle deposits (Pfand) that impact the final total as separate line items in the 'items' list with their negative or positive amounts (e.g., {"item": "Rabatt 10%", "price": "-2,70"}, {"item": "Leergut / Pfand", "price": "-0,50"}). The sum of all item prices must match the final receipt 'total'.
 
 JSON Structure:
 {
@@ -65,7 +67,7 @@ DEFAULT_MODEL = "qwen/qwen3.6-27b"
 JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "75"))
 MAX_IMAGE_DIMENSION = int(os.getenv("MAX_IMAGE_DIMENSION", "800"))
 ALLOWED_ORIGIN = (os.getenv("ALLOWED_ORIGIN") or "").strip()
-SECRET_KEY = os.getenv("SECRET_KEY")
+SECRET_KEY = os.getenv("SECRET_KEY") or "default-development-receipt-tracker-secret"
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 
 app = Flask(__name__)
@@ -108,6 +110,29 @@ else:
 application = app
 db = SQLAlchemy(app)
 jwt = JWTManager(app)
+
+from sqlalchemy.engine import Engine
+
+# Performance & Concurrency tuning for SQLite (standard single-file mode, busy timeout, foreign keys)
+@event.listens_for(Engine, "connect")
+def set_sqlite_pragma(dbapi_connection, connection_record):
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("PRAGMA journal_mode=DELETE")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA cache_size=-64000")
+    finally:
+        cursor.close()
+
+# Apply standard HTTP security headers
+@app.after_request
+def apply_security_headers(response: Response) -> Response:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 limiter = Limiter(
     get_remote_address,
@@ -160,6 +185,9 @@ class User(db.Model):
 
 class Receipt(db.Model):
     __tablename__ = "receipts"
+    __table_args__ = (
+        db.Index("idx_receipts_user_date_id", "user_id", "receipt_date", "id"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
@@ -169,6 +197,9 @@ class Receipt(db.Model):
     extracted_json = db.Column(db.Text, nullable=False)
     model_name = db.Column(db.String(120), nullable=False)
     receipt_date = db.Column(db.Date, nullable=True, index=True)
+    supermarket_name = db.Column(db.String(255), nullable=True, index=True)
+    total_amount = db.Column(db.Numeric(10, 2), nullable=True, index=True)
+    currency = db.Column(db.String(10), nullable=True, default="EUR")
     created_at = db.Column(
         db.DateTime(timezone=True),
         nullable=False,
@@ -193,13 +224,21 @@ class Receipt(db.Model):
             "image_url": f"/api/receipts/{self.id}/image",
             "model": self.model_name,
             "receipt_date": self.receipt_date.isoformat() if self.receipt_date else None,
+            "supermarket_name": self.supermarket_name,
+            "total_amount": float(self.total_amount) if self.total_amount is not None else None,
+            "currency": self.currency or "EUR",
             "created_at": self.created_at.isoformat(),
+            "items": [it.to_dict() for it in self.items],
             "data": parsed,
         }
 
 
 class ReceiptItem(db.Model):
     __tablename__ = "receipt_items"
+    __table_args__ = (
+        db.Index("idx_receipt_items_user_date", "user_id", "receipt_date"),
+        db.Index("idx_receipt_items_user_name", "user_id", "item_name"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     receipt_id = db.Column(db.Integer, db.ForeignKey("receipts.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -228,6 +267,9 @@ class ReceiptItem(db.Model):
 class TokenBlocklist(db.Model):
     """Stores revoked JWT jti values so logout truly invalidates tokens server-side."""
     __tablename__ = "token_blocklist"
+    __table_args__ = (
+        db.Index("idx_token_blocklist_created", "created_at"),
+    )
 
     id = db.Column(db.Integer, primary_key=True)
     jti = db.Column(db.String(36), nullable=False, unique=True, index=True)
@@ -251,22 +293,85 @@ def cleanup_expired_tokens() -> None:
     db.session.commit()
 
 
+def ensure_schema_upgrades() -> None:
+    """Safely adds missing columns and performance indexes to existing SQLite tables without breaking data."""
+    with db.engine.connect() as conn:
+        result = conn.execute(text("PRAGMA table_info(receipts)"))
+        existing_cols = {row[1] for row in result.fetchall()}
+
+        if "supermarket_name" not in existing_cols:
+            conn.execute(text("ALTER TABLE receipts ADD COLUMN supermarket_name VARCHAR(255)"))
+        if "total_amount" not in existing_cols:
+            conn.execute(text("ALTER TABLE receipts ADD COLUMN total_amount NUMERIC(10, 2)"))
+        if "currency" not in existing_cols:
+            conn.execute(text("ALTER TABLE receipts ADD COLUMN currency VARCHAR(10) DEFAULT 'EUR'"))
+
+        # Performance indexes for fast lookups & aggregations
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_receipts_user_date_id ON receipts (user_id, receipt_date, id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_receipts_supermarket ON receipts (supermarket_name)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_receipts_total ON receipts (total_amount)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_receipt_items_user_date ON receipt_items (user_id, receipt_date)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_receipt_items_user_name ON receipt_items (user_id, item_name)"))
+        conn.commit()
+
+
+def backfill_receipt_metadata() -> None:
+    """Populates supermarket_name, total_amount, and currency from extracted_json for existing records."""
+    missing_receipts = Receipt.query.filter(
+        (Receipt.supermarket_name.is_(None)) | (Receipt.total_amount.is_(None))
+    ).all()
+    if missing_receipts:
+        for r in missing_receipts:
+            try:
+                data = json.loads(r.extracted_json or "{}")
+                if not r.supermarket_name:
+                    r.supermarket_name = (data.get("supermarket_name") or "").strip() or None
+                if r.total_amount is None:
+                    r.total_amount = parse_price_amount(str(data.get("total") or ""))
+                if not r.currency:
+                    r.currency = (data.get("currency") or "EUR").strip()
+            except Exception:
+                pass
+        db.session.commit()
+
+
+def reconcile_receipt_item_discrepancies() -> None:
+    """Reconciles existing receipts so item line sums match receipt.total_amount."""
+    all_receipts = Receipt.query.all()
+    for r in all_receipts:
+        try:
+            data = json.loads(r.extracted_json or "{}")
+            sync_receipt_items(r, data)
+        except Exception:
+            pass
+    db.session.commit()
+
+
 with app.app_context():
     os.makedirs(app.instance_path, exist_ok=True)
     os.makedirs(UPLOAD_FOLDER, exist_ok=True)
     db.create_all()
     try:
+        ensure_schema_upgrades()
+        backfill_receipt_metadata()
+        reconcile_receipt_item_discrepancies()
         cleanup_expired_tokens()
-    except Exception:
+    except Exception as e:
+        app.logger.exception("Startup database upgrade/backfill failed: %s", e)
         db.session.rollback()
 
 
 # Helper Functions
+_groq_client: Groq | None = None
+
 def get_groq_client() -> Groq:
+    global _groq_client
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise RuntimeError("Missing GROQ_API_KEY in environment variables.")
-    return Groq(api_key=api_key)
+    if _groq_client is None or getattr(_groq_client, "api_key", None) != api_key:
+        _groq_client = Groq(api_key=api_key)
+    return _groq_client
 
 
 def clean_llm_output(text: str) -> tuple[str, str | None]:
@@ -489,13 +594,16 @@ def compress_image_to_jpeg(image_bytes: bytes) -> bytes:
 
 
 def sync_receipt_items(receipt: Receipt, payload_data: dict[str, Any]) -> None:
-    """Syncs items into receipt_items table for normalized item searching."""
+    """Syncs items into receipt_items table for normalized item searching, ensuring item totals reconcile with receipt total."""
     ReceiptItem.query.filter_by(receipt_id=receipt.id).delete()
 
     parsed_date = parse_date_string(payload_data.get("date"))
     receipt.receipt_date = parsed_date
 
     items = payload_data.get("items")
+    items_sum = 0.0
+    has_valid_items = False
+
     if isinstance(items, list):
         for item_entry in items:
             if not isinstance(item_entry, dict):
@@ -507,6 +615,9 @@ def sync_receipt_items(receipt: Receipt, payload_data: dict[str, Any]) -> None:
             price_raw = item_entry.get("price")
             price_raw_str = str(price_raw).strip() if price_raw is not None else None
             price_amount = parse_price_amount(price_raw_str)
+            if price_amount is not None:
+                items_sum += price_amount
+                has_valid_items = True
 
             db_item = ReceiptItem(
                 receipt_id=receipt.id,
@@ -518,14 +629,35 @@ def sync_receipt_items(receipt: Receipt, payload_data: dict[str, Any]) -> None:
             )
             db.session.add(db_item)
 
+    # Automatically reconcile any discrepancy between line items and receipt total_amount (e.g. store discounts or extra fees)
+    if has_valid_items and receipt.total_amount is not None:
+        diff = round(float(receipt.total_amount) - items_sum, 2)
+        if abs(diff) >= 0.01:
+            adjustment_name = "Discount / Rabatt" if diff < 0 else "Tax / Extra Fees"
+            db_item = ReceiptItem(
+                receipt_id=receipt.id,
+                user_id=receipt.user_id,
+                item_name=adjustment_name,
+                price_raw=f"{diff:+.2f}",
+                price_amount=diff,
+                receipt_date=parsed_date,
+            )
+            db.session.add(db_item)
+
 
 # Authentication Helpers
+def safe_get_csrf_token(encoded_token: str) -> str | None:
+    try:
+        return get_csrf_token(encoded_token)
+    except (KeyError, Exception):
+        return None
+
 def load_current_user() -> User:
     """Load the authenticated user from the JWT identity. Must be called inside a @jwt_required() route."""
     user_id = get_jwt_identity()
     if not user_id:
         raise ValueError("No user identity found")
-    user = User.query.get(int(user_id))
+    user = db.session.get(User, int(user_id))
     if not user:
         raise ValueError("User not found")
     return user
@@ -548,7 +680,7 @@ def auth_me() -> tuple[Any, int]:
     if not user_id:
         return jsonify({"authenticated": False}), 401
     try:
-        user = User.query.get(int(user_id))
+        user = db.session.get(User, int(user_id))
     except (ValueError, TypeError):
         return jsonify({"authenticated": False}), 401
     if not user:
@@ -584,7 +716,7 @@ def register() -> tuple[Any, int]:
 
     access_token = create_access_token(identity=str(user.id))
     refresh_token = create_refresh_token(identity=str(user.id))
-    csrf_token = get_csrf_token(access_token)
+    csrf_token = safe_get_csrf_token(access_token)
     response = jsonify({"success": True, "user": user.to_dict(), "csrf_token": csrf_token})
     set_access_cookies(response, access_token)
     set_refresh_cookies(response, refresh_token)
@@ -604,7 +736,7 @@ def login() -> tuple[Any, int]:
 
     access_token = create_access_token(identity=str(user.id))
     refresh_token = create_refresh_token(identity=str(user.id))
-    csrf_token = get_csrf_token(access_token)
+    csrf_token = safe_get_csrf_token(access_token)
     response = jsonify({"success": True, "user": user.to_dict(), "csrf_token": csrf_token})
     set_access_cookies(response, access_token)
     set_refresh_cookies(response, refresh_token)
@@ -618,6 +750,10 @@ def logout() -> tuple[Any, int]:
     blocklist_entry = TokenBlocklist(jti=jti)
     db.session.add(blocklist_entry)
     db.session.commit()
+    try:
+        cleanup_expired_tokens()
+    except Exception:
+        db.session.rollback()
     response = jsonify({"success": True})
     unset_jwt_cookies(response)
     return response, 200
@@ -629,7 +765,7 @@ def refresh_token() -> tuple[Any, int]:
     """Issue a new access token using the refresh token cookie."""
     user_id = get_jwt_identity()
     new_access_token = create_access_token(identity=str(user_id))
-    csrf_token = get_csrf_token(new_access_token)
+    csrf_token = safe_get_csrf_token(new_access_token)
     response = jsonify({"refreshed": True, "csrf_token": csrf_token})
     set_access_cookies(response, new_access_token)
     return response, 200
@@ -671,41 +807,37 @@ def extract_receipt() -> tuple[Any, int]:
             mime_type=compressed_mime_type,
         )
 
+        extracted_store = (extracted.get("supermarket_name") or "").strip() or None
+        extracted_total_str = (extracted.get("total") or "").strip()
+        extracted_total_amount = parse_price_amount(extracted_total_str)
+        extracted_date_str = (extracted.get("date") or "").strip()
+        parsed_date = parse_date_string(extracted_date_str)
+        extracted_currency = (extracted.get("currency") or "EUR").strip()
+
         force_save = (request.args.get("force") == "true") or (request.form.get("force") == "true")
 
-        if not force_save:
-            extracted_store = (extracted.get("supermarket_name") or "").strip().lower()
-            extracted_total = (extracted.get("total") or "").strip()
-            extracted_date_str = (extracted.get("date") or "").strip()
-            parsed_date = parse_date_string(extracted_date_str)
+        if not force_save and extracted_store and (extracted_total_amount is not None):
+            dup_query = Receipt.query.filter_by(
+                user_id=user.id,
+                supermarket_name=extracted_store,
+                total_amount=extracted_total_amount,
+            )
+            if parsed_date:
+                dup_query = dup_query.filter_by(receipt_date=parsed_date)
 
-            if extracted_store and extracted_total:
-                # Query target user receipts directly by receipt_date if available
-                query = Receipt.query.filter_by(user_id=user.id)
-                if parsed_date:
-                    query = query.filter_by(receipt_date=parsed_date)
-
-                recent_candidate_receipts = query.order_by(Receipt.id.desc()).limit(50).all()
-                for r in recent_candidate_receipts:
-                    try:
-                        r_data = json.loads(r.extracted_json or "{}")
-                        r_store = (r_data.get("supermarket_name") or "").strip().lower()
-                        r_total = (r_data.get("total") or "").strip()
-
-                        if r_store == extracted_store and r_total == extracted_total:
-                            return (
-                                jsonify(
-                                    {
-                                        "error": f"Duplicate receipt detected for {extracted.get('supermarket_name')} ({extracted.get('total')}).",
-                                        "is_duplicate": True,
-                                        "existing_receipt_id": r.id,
-                                        "data": extracted,
-                                    }
-                                ),
-                                409,
-                            )
-                    except Exception:
-                        continue
+            dup_receipt = dup_query.order_by(Receipt.id.desc()).first()
+            if dup_receipt:
+                return (
+                    jsonify(
+                        {
+                            "error": f"Duplicate receipt detected for {extracted.get('supermarket_name')} ({extracted.get('total')}).",
+                            "is_duplicate": True,
+                            "existing_receipt_id": dup_receipt.id,
+                            "data": extracted,
+                        }
+                    ),
+                    409,
+                )
 
         disk_filename = f"user_{user.id}_{int(datetime.now(timezone.utc).timestamp())}_{uuid.uuid4().hex[:8]}.jpg"
         filepath = os.path.join(UPLOAD_FOLDER, disk_filename)
@@ -719,6 +851,10 @@ def extract_receipt() -> tuple[Any, int]:
         receipt.image_path = disk_filename
         receipt.extracted_json = json.dumps(extracted, ensure_ascii=False)
         receipt.model_name = os.getenv("GROQ_MODEL", DEFAULT_MODEL)
+        receipt.receipt_date = parsed_date
+        receipt.supermarket_name = extracted_store
+        receipt.total_amount = extracted_total_amount
+        receipt.currency = extracted_currency
 
         db.session.add(receipt)
         db.session.flush()
@@ -770,7 +906,7 @@ def list_receipts() -> tuple[Any, int]:
     user = load_current_user()
 
     limit = request.args.get("limit", default=20, type=int) or 20
-    limit = max(1, min(limit, 100))
+    limit = max(1, min(limit, 500))
     offset = request.args.get("offset", default=0, type=int) or 0
     offset = max(0, offset)
     sort_by = request.args.get("sort", default="date_desc", type=str)
@@ -887,6 +1023,10 @@ def update_receipt(receipt_id: int) -> tuple[Any, int]:
 
     normalized_payload = normalize_receipt_payload(merged_data)
     receipt.extracted_json = json.dumps(normalized_payload, ensure_ascii=False)
+    receipt.supermarket_name = (normalized_payload.get("supermarket_name") or "").strip() or None
+    receipt.total_amount = parse_price_amount(str(normalized_payload.get("total") or ""))
+    receipt.currency = (normalized_payload.get("currency") or "EUR").strip()
+    receipt.receipt_date = parse_date_string(normalized_payload.get("date"))
 
     sync_receipt_items(receipt, normalized_payload)
     db.session.commit()
@@ -927,7 +1067,9 @@ def get_receipt_image(receipt_id: int) -> Response | tuple[Any, int]:
     if not os.path.exists(os.path.join(UPLOAD_FOLDER, receipt.image_path)):
         return jsonify({"error": "Image file missing on server."}), 404
 
-    return send_from_directory(UPLOAD_FOLDER, receipt.image_path, mimetype=receipt.mime_type)
+    response = send_from_directory(UPLOAD_FOLDER, receipt.image_path, mimetype=receipt.mime_type)
+    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    return response
 
 
 # Scalable Items Search & Analytics Endpoints
@@ -961,14 +1103,20 @@ def search_items() -> tuple[Any, int]:
     query_str = (request.args.get("q") or "").strip()
     month_filter = (request.args.get("month") or "").strip()
 
-    items_query = db.session.query(ReceiptItem, Receipt.filename, Receipt.extracted_json).join(
-        Receipt, ReceiptItem.receipt_id == Receipt.id
-    ).filter(ReceiptItem.user_id == user.id)
+    limit = request.args.get("limit", default=20, type=int) or 20
+    limit = max(1, min(limit, 100))
+    offset = request.args.get("offset", default=0, type=int) or 0
+    offset = max(0, offset)
+
+    # Base filter conditions
+    item_filters = [ReceiptItem.user_id == user.id]
 
     if query_str:
         escaped_query = query_str.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        items_query = items_query.filter(ReceiptItem.item_name.ilike(f"%{escaped_query}%", escape="\\"))
+        item_filters.append(ReceiptItem.item_name.ilike(f"%{escaped_query}%", escape="\\"))
 
+    start_dt = None
+    end_dt = None
     if month_filter and re.match(r"^\d{4}-\d{2}$", month_filter):
         year, month = map(int, month_filter.split("-"))
         start_dt = date(year, month, 1)
@@ -976,100 +1124,140 @@ def search_items() -> tuple[Any, int]:
             end_dt = date(year + 1, 1, 1)
         else:
             end_dt = date(year, month + 1, 1)
-        items_query = items_query.filter(
-            ReceiptItem.receipt_date >= start_dt,
-            ReceiptItem.receipt_date < end_dt,
+        item_filters.append(ReceiptItem.receipt_date >= start_dt)
+        item_filters.append(ReceiptItem.receipt_date < end_dt)
+
+    # Overall totals for the active filter
+    if not query_str:
+        # When viewing all items (not filtering by name), total spend is bound directly to the receipts source of truth
+        receipt_tot_query = db.session.query(
+            func.coalesce(func.sum(Receipt.total_amount), 0.0)
+        ).filter(Receipt.user_id == user.id)
+        if start_dt and end_dt:
+            receipt_tot_query = receipt_tot_query.filter(
+                Receipt.receipt_date >= start_dt,
+                Receipt.receipt_date < end_dt,
+            )
+        total_spent = float(receipt_tot_query.scalar() or 0.0)
+
+        total_records = (
+            db.session.query(func.count(ReceiptItem.id))
+            .filter(*item_filters)
+            .scalar()
+            or 0
+        )
+    else:
+        stats_row = (
+            db.session.query(
+                func.count(ReceiptItem.id).label("total_records"),
+                func.coalesce(func.sum(ReceiptItem.price_amount), 0.0).label("total_spend"),
+            )
+            .filter(*item_filters)
+            .one()
+        )
+        total_records = stats_row.total_records or 0
+        total_spent = float(stats_row.total_spend or 0.0)
+
+    # Aggregated items grouped by item_name
+    agg_query = (
+        db.session.query(
+            ReceiptItem.item_name,
+            func.count(ReceiptItem.id).label("count"),
+            func.coalesce(func.sum(ReceiptItem.price_amount), 0.0).label("total_spent"),
+            func.min(ReceiptItem.price_amount).label("min_price"),
+            func.max(ReceiptItem.price_amount).label("max_price"),
+            func.avg(ReceiptItem.price_amount).label("avg_price"),
+        )
+        .filter(*item_filters)
+        .group_by(ReceiptItem.item_name)
+    )
+
+    # Total unique items matching filter
+    total_unique_items = (
+        db.session.query(func.count(func.distinct(ReceiptItem.item_name)))
+        .filter(*item_filters)
+        .scalar()
+        or 0
+    )
+
+    # Database-level pagination
+    paginated_rows = (
+        agg_query.order_by(desc("total_spent"), ReceiptItem.item_name.asc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    paged_names = [row.item_name for row in paginated_rows]
+    instances_by_name: dict[str, list[dict[str, Any]]] = {name: [] for name in paged_names}
+
+    if paged_names:
+        inst_filters = [
+            ReceiptItem.user_id == user.id,
+            ReceiptItem.item_name.in_(paged_names),
+        ]
+        if start_dt and end_dt:
+            inst_filters.append(ReceiptItem.receipt_date >= start_dt)
+            inst_filters.append(ReceiptItem.receipt_date < end_dt)
+
+        inst_query = (
+            db.session.query(
+                ReceiptItem,
+                func.coalesce(Receipt.supermarket_name, "Unknown Supermarket").label("supermarket"),
+                func.coalesce(Receipt.currency, "EUR").label("currency"),
+            )
+            .join(Receipt, ReceiptItem.receipt_id == Receipt.id)
+            .filter(*inst_filters)
+            .order_by(ReceiptItem.receipt_date.desc().nullslast(), ReceiptItem.id.desc())
         )
 
-    results = items_query.order_by(ReceiptItem.receipt_date.desc().nullslast(), ReceiptItem.id.desc()).all()
-
-    aggregated: dict[str, dict[str, Any]] = {}
-    total_spent = 0.0
-
-    for item, filename, extracted_json_str in results:
-        parsed_json = {}
-        try:
-            parsed_json = json.loads(extracted_json_str)
-        except json.JSONDecodeError:
-            pass
-
-        supermarket = parsed_json.get("supermarket_name") or "Unknown Supermarket"
-        currency = parsed_json.get("currency") or "EUR"
-
-        item_key = item.item_name.strip()
-        price_val = float(item.price_amount) if item.price_amount is not None else None
-
-        if price_val is not None:
-            total_spent += price_val
-
-        if item_key not in aggregated:
-            aggregated[item_key] = {
-                "item_name": item_key,
-                "count": 0,
-                "total_spent": 0.0,
-                "prices": [],
-                "currency": currency,
-                "instances": [],
-            }
-
-        entry = aggregated[item_key]
-        entry["count"] += 1
-
-        if price_val is not None:
-            entry["total_spent"] += price_val
-            entry["prices"].append(price_val)
-
-        entry["instances"].append(
-            {
-                "id": item.id,
-                "receipt_id": item.receipt_id,
-                "supermarket": supermarket,
-                "currency": currency,
-                "price_raw": item.price_raw,
-                "price_amount": price_val,
-                "date": item.receipt_date.isoformat() if item.receipt_date else None,
-            }
-        )
+        for it, store, curr in inst_query.all():
+            if it.item_name in instances_by_name:
+                instances_by_name[it.item_name].append(
+                    {
+                        "id": it.id,
+                        "receipt_id": it.receipt_id,
+                        "supermarket": store,
+                        "currency": curr,
+                        "price_raw": it.price_raw,
+                        "price_amount": float(it.price_amount) if it.price_amount is not None else None,
+                        "date": it.receipt_date.isoformat() if it.receipt_date else None,
+                    }
+                )
 
     output_items = []
-    for item_key, entry in sorted(aggregated.items(), key=lambda x: x[1]["total_spent"], reverse=True):
-        prices = entry["prices"]
-        min_price = min(prices) if prices else None
-        max_price = max(prices) if prices else None
-        avg_price = (sum(prices) / len(prices)) if prices else None
+    for row in paginated_rows:
+        min_price = float(row.min_price) if row.min_price is not None else None
+        max_price = float(row.max_price) if row.max_price is not None else None
+        avg_price = float(row.avg_price) if row.avg_price is not None else None
+        item_instances = instances_by_name.get(row.item_name, [])
+        currency = item_instances[0]["currency"] if item_instances else "EUR"
 
         output_items.append(
             {
-                "item_name": entry["item_name"],
-                "count": entry["count"],
-                "total_spent": round(entry["total_spent"], 2),
-                "currency": entry["currency"],
+                "item_name": row.item_name,
+                "count": row.count,
+                "total_spent": round(float(row.total_spent), 2),
+                "currency": currency,
                 "min_price": round(min_price, 2) if min_price is not None else None,
                 "max_price": round(max_price, 2) if max_price is not None else None,
                 "avg_price": round(avg_price, 2) if avg_price is not None else None,
-                "instances": entry["instances"],
+                "instances": item_instances,
             }
         )
 
-    limit = request.args.get("limit", default=20, type=int) or 20
-    limit = max(1, min(limit, 100))
-    offset = request.args.get("offset", default=0, type=int) or 0
-    offset = max(0, offset)
-
-    total_unique_items = len(output_items)
-    paginated_items = output_items[offset : offset + limit]
     has_more = (offset + limit) < total_unique_items
-    next_offset = offset + len(paginated_items)
+    next_offset = offset + len(output_items)
 
     return (
         jsonify(
             {
                 "query": query_str,
                 "month": month_filter,
-                "total_records": len(results),
+                "total_records": total_records,
                 "total_unique_items": total_unique_items,
                 "total_spend": round(total_spent, 2),
-                "items": paginated_items,
+                "items": output_items,
                 "has_more": has_more,
                 "next_offset": next_offset,
             }
@@ -1081,57 +1269,71 @@ def search_items() -> tuple[Any, int]:
 @app.get("/api/dashboard/summary")
 @jwt_required()
 def get_dashboard_summary() -> tuple[Any, int]:
-    """Computes total spend, average spend, top stores, and monthly spend breakdown across ALL user receipts."""
+    """Computes total spend, average spend, top stores, and monthly spend breakdown across ALL user receipts using native SQL aggregations."""
     user = load_current_user()
-    receipts = Receipt.query.filter_by(user_id=user.id).all()
 
-    total_receipts = len(receipts)
-    total_spend = 0.0
-    store_totals: dict[str, float] = {}
-    monthly_totals: dict[str, float] = {}
-    primary_currency = "EUR"
+    # 1. Total spend, avg spend, total receipts
+    summary_row = (
+        db.session.query(
+            func.count(Receipt.id).label("total_receipts"),
+            func.coalesce(func.sum(Receipt.total_amount), 0.0).label("total_spend"),
+            func.coalesce(func.avg(Receipt.total_amount), 0.0).label("avg_spend"),
+        )
+        .filter(Receipt.user_id == user.id)
+        .one()
+    )
 
-    for r in receipts:
-        parsed_data = {}
-        try:
-            parsed_data = json.loads(r.extracted_json or "{}")
-        except Exception:
-            pass
+    total_receipts = summary_row.total_receipts or 0
+    total_spend = float(summary_row.total_spend or 0.0)
+    average_spend = float(summary_row.avg_spend or 0.0)
 
-        if parsed_data.get("currency") and primary_currency == "EUR":
-            primary_currency = parsed_data.get("currency")
+    # 2. Primary currency
+    first_currency = (
+        db.session.query(Receipt.currency)
+        .filter(Receipt.user_id == user.id, Receipt.currency.isnot(None))
+        .first()
+    )
+    primary_currency = first_currency[0] if first_currency and first_currency[0] else "EUR"
 
-        # Calculate amount from parsed_data or items
-        total_str = parsed_data.get("total")
-        amount = parse_price_amount(str(total_str) if total_str is not None else None)
-
-        if amount is None:
-            # Sum from receipt items if total unavailable
-            item_sum = sum(
-                float(it.price_amount) for it in r.items if it.price_amount is not None
-            )
-            amount = item_sum if item_sum > 0 else 0.0
-
-        total_spend += amount
-
-        store = (parsed_data.get("supermarket_name") or "Unknown Supermarket").strip() or "Unknown Supermarket"
-        store_totals[store] = store_totals.get(store, 0.0) + amount
-
-        trip_date = r.receipt_date or parse_date_string(parsed_data.get("date")) or (r.created_at.date() if r.created_at else None)
-        if trip_date:
-            month_key = trip_date.strftime("%Y-%m")
-            monthly_totals[month_key] = monthly_totals.get(month_key, 0.0) + amount
-
-    average_spend = total_spend / total_receipts if total_receipts > 0 else 0.0
+    # 3. Top stores
+    top_stores_query = (
+        db.session.query(
+            func.coalesce(Receipt.supermarket_name, "Unknown Supermarket").label("store_name"),
+            func.sum(Receipt.total_amount).label("store_spend"),
+        )
+        .filter(Receipt.user_id == user.id)
+        .group_by("store_name")
+        .order_by(desc("store_spend"))
+        .limit(5)
+        .all()
+    )
 
     top_stores = [
-        {"name": store, "value": round(val, 2)}
-        for store, val in sorted(store_totals.items(), key=lambda x: x[1], reverse=True)[:5]
+        {"name": store, "value": round(float(val or 0.0), 2)}
+        for store, val in top_stores_query
     ]
+
+    # 4. Monthly spend totals
+    month_col = func.strftime("%Y-%m", Receipt.receipt_date)
+    monthly_query = (
+        db.session.query(
+            month_col.label("month_str"),
+            func.sum(Receipt.total_amount).label("month_spend"),
+        )
+        .filter(Receipt.user_id == user.id, Receipt.receipt_date.isnot(None))
+        .group_by("month_str")
+        .order_by("month_str")
+        .all()
+    )
+
+    monthly_totals = {
+        m: round(float(v or 0.0), 2)
+        for m, v in monthly_query if m
+    }
 
     sorted_months = sorted(monthly_totals.items(), key=lambda x: x[0])
     monthly_data = [
-        {"month": m, "value": round(v, 2)}
+        {"month": m, "value": v}
         for m, v in sorted_months[-6:]
     ]
 
@@ -1143,7 +1345,7 @@ def get_dashboard_summary() -> tuple[Any, int]:
             "total_receipts": total_receipts,
             "top_stores": top_stores,
             "monthly_data": monthly_data,
-            "monthly_spend_by_month": {m: round(v, 2) for m, v in monthly_totals.items()},
+            "monthly_spend_by_month": monthly_totals,
         }
     ), 200
 

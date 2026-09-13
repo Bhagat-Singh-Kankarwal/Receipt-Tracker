@@ -1,11 +1,45 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import Chart from 'chart.js/auto'
-import { formatMoney } from '../utils/receiptHelpers'
+import {
+    Chart as ChartJS,
+    CategoryScale,
+    LinearScale,
+    PointElement,
+    LineElement,
+    ArcElement,
+    Tooltip,
+    Legend,
+    Filler,
+    LineController,
+    DoughnutController,
+} from 'chart.js'
+import { formatMoney, normalizeCurrency, parseAmount } from '../utils/receiptHelpers'
 import { offlineDb } from '../utils/offlineDb'
 import { fetchApi } from '../utils/fetchApi'
 
+ChartJS.register(
+    CategoryScale,
+    LinearScale,
+    PointElement,
+    LineElement,
+    ArcElement,
+    Tooltip,
+    Legend,
+    Filler,
+    LineController,
+    DoughnutController,
+)
 
 const CHART_COLORS = ['#9B5E3D', '#C1885F', '#5F6E57', '#B97E4F', '#7C432B', '#8D9D83']
+
+const DEFAULT_FALLBACK_DASHBOARD = {
+    currency: '£',
+    totalSpend: 0,
+    averageSpend: 0,
+    totalReceipts: 0,
+    topStores: [],
+    monthlyData: [],
+    monthlySpendByMonth: {},
+}
 
 function formatMonthKey(key) {
     if (!/^\d{4}-\d{2}$/.test(key)) return key
@@ -15,7 +49,7 @@ function formatMonthKey(key) {
     return new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' }).format(d)
 }
 
-function DashboardPage({ dashboard: fallbackDashboard, apiBaseUrl }) {
+function DashboardPage({ dashboard: fallbackDashboard = DEFAULT_FALLBACK_DASHBOARD, apiBaseUrl }) {
     const monthlyChartCanvasRef = useRef(null)
     const storesChartCanvasRef = useRef(null)
 
@@ -35,10 +69,80 @@ function DashboardPage({ dashboard: fallbackDashboard, apiBaseUrl }) {
                 const res = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/dashboard/summary`)
                 if (res.ok) {
                     const data = await res.json()
-                    if (isActive) setSummaryData(data)
+                    if (isActive) {
+                        setSummaryData(data)
+                        void offlineDb.saveDashboardSummary(data)
+                    }
+                    return
                 }
             } catch {
-                // Ignore and use fallbackDashboard
+                // Offline fallback: load cached summary or compute from cached receipts
+            }
+
+            try {
+                // 1. Try reading saved dashboard summary from IndexedDB
+                const cachedSummary = await offlineDb.getDashboardSummary()
+                if (cachedSummary && isActive) {
+                    setSummaryData(cachedSummary)
+                    return
+                }
+
+                // 2. Otherwise compute dynamically from cached receipts
+                const cached = await offlineDb.getReceipts()
+                if (cached && cached.length > 0 && isActive) {
+                    let total = 0
+                    const storeCounts = new Map()
+                    const monthlyTotals = {}
+                    const detectedCurrency = cached[0]?.currency || cached[0]?.data?.currency || 'EUR'
+
+                    cached.forEach((r) => {
+                        const val = typeof r.total_amount === 'number' && !Number.isNaN(r.total_amount)
+                            ? r.total_amount
+                            : parseAmount(r?.data?.total) || 0
+
+                        total += val
+
+                        const store = (r.supermarket_name || r.data?.supermarket_name || 'Unknown').trim() || 'Unknown'
+                        storeCounts.set(store, (storeCounts.get(store) || 0) + val)
+
+                        const rDate = r.receipt_date || r.data?.date || r.created_at || ''
+                        const monthStr = String(rDate).slice(0, 7)
+                        if (/^\d{4}-\d{2}$/.test(monthStr)) {
+                            monthlyTotals[monthStr] = (monthlyTotals[monthStr] || 0) + val
+                        }
+                    })
+
+                    const topStores = Array.from(storeCounts.entries())
+                        .sort((a, b) => b[1] - a[1])
+                        .slice(0, 5)
+                        .map(([name, value]) => ({ name, value: Math.round(value * 100) / 100 }))
+
+                    const sortedMonths = Object.entries(monthlyTotals).sort((a, b) => a[0].localeCompare(b[0]))
+                    const monthlyData = sortedMonths.slice(-6).map(([month, value]) => ({
+                        month,
+                        value: Math.round(value * 100) / 100,
+                    }))
+
+                    const roundedMonthlySpend = {}
+                    Object.entries(monthlyTotals).forEach(([m, v]) => {
+                        roundedMonthlySpend[m] = Math.round(v * 100) / 100
+                    })
+
+                    const computedSummary = {
+                        currency: normalizeCurrency(detectedCurrency),
+                        total_spend: Math.round(total * 100) / 100,
+                        average_spend: cached.length ? Math.round((total / cached.length) * 100) / 100 : 0,
+                        total_receipts: cached.length,
+                        top_stores: topStores,
+                        monthly_data: monthlyData,
+                        monthly_spend_by_month: roundedMonthlySpend,
+                    }
+
+                    setSummaryData(computedSummary)
+                    void offlineDb.saveDashboardSummary(computedSummary)
+                }
+            } catch {
+                // Ignore and use fallback
             }
         }
         void fetchSummary()
@@ -46,19 +150,20 @@ function DashboardPage({ dashboard: fallbackDashboard, apiBaseUrl }) {
     }, [apiBaseUrl])
 
     const dashboard = useMemo(() => {
-        if (!summaryData) return fallbackDashboard
+        const fallback = fallbackDashboard || DEFAULT_FALLBACK_DASHBOARD
+        if (!summaryData) return fallback
         return {
-            currency: summaryData.currency || fallbackDashboard.currency,
-            totalSpend: summaryData.total_spend ?? fallbackDashboard.totalSpend,
-            averageSpend: summaryData.average_spend ?? fallbackDashboard.averageSpend,
-            totalReceipts: summaryData.total_receipts ?? fallbackDashboard.totalReceipts,
-            topStores: summaryData.top_stores || fallbackDashboard.topStores,
+            currency: summaryData.currency || fallback.currency || '£',
+            totalSpend: summaryData.total_spend ?? fallback.totalSpend ?? 0,
+            averageSpend: summaryData.average_spend ?? fallback.averageSpend ?? 0,
+            totalReceipts: summaryData.total_receipts ?? fallback.totalReceipts ?? 0,
+            topStores: summaryData.top_stores || fallback.topStores || [],
             monthlyData: (summaryData.monthly_data || []).map((entry) => ({
                 month: entry.month,
                 label: formatMonthKey(entry.month),
                 value: entry.value,
             })),
-            monthlySpendByMonth: summaryData.monthly_spend_by_month || fallbackDashboard.monthlySpendByMonth,
+            monthlySpendByMonth: summaryData.monthly_spend_by_month || fallback.monthlySpendByMonth || {},
         }
     }, [fallbackDashboard, summaryData])
 
@@ -159,7 +264,7 @@ function DashboardPage({ dashboard: fallbackDashboard, apiBaseUrl }) {
             return
         }
 
-        monthlyChartInstanceRef.current = new Chart(monthlyChartCanvasRef.current, {
+        monthlyChartInstanceRef.current = new ChartJS(monthlyChartCanvasRef.current, {
             type: 'line',
             data: {
                 labels: dashboard.monthlyData.map((entry) => entry.label),
@@ -230,7 +335,7 @@ function DashboardPage({ dashboard: fallbackDashboard, apiBaseUrl }) {
             return
         }
 
-        storesChartInstanceRef.current = new Chart(storesChartCanvasRef.current, {
+        storesChartInstanceRef.current = new ChartJS(storesChartCanvasRef.current, {
             type: 'doughnut',
             data: {
                 labels: dashboard.topStores.map((store) => store.name),

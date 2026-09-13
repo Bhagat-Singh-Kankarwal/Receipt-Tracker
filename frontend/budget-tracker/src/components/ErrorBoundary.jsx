@@ -30,16 +30,27 @@ class ErrorBoundary extends Component {
                         <p className="mt-2 text-xs text-muted">
                             An unexpected error occurred while rendering the page.
                         </p>
-                        <button
-                            type="button"
-                            onClick={() => {
-                                this.setState({ hasError: false, error: null })
-                                window.location.reload()
-                            }}
-                            className="mt-5 w-full rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-[#fff8ee] shadow-lift hover:bg-primary-deep"
-                        >
-                            Reload Application
-                        </button>
+                        <div className="mt-5 flex flex-col gap-2 sm:flex-row">
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    this.setState({ hasError: false, error: null })
+                                }}
+                                className="w-full rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-[#fff8ee] shadow-lift hover:bg-primary-deep"
+                            >
+                                Try Again
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    this.setState({ hasError: false, error: null })
+                                    window.location.reload()
+                                }}
+                                className="w-full rounded-xl border border-line bg-paper px-4 py-2.5 text-xs font-semibold text-muted hover:bg-surface hover:text-ink"
+                            >
+                                Reload App
+                            </button>
+                        </div>
                     </div>
                 </div>
             )
