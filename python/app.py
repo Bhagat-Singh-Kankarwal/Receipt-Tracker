@@ -187,6 +187,7 @@ class Receipt(db.Model):
     __tablename__ = "receipts"
     __table_args__ = (
         db.Index("idx_receipts_user_date_id", "user_id", "receipt_date", "id"),
+        db.Index("idx_receipts_user_store", "user_id", "supermarket_name"),
     )
 
     id = db.Column(db.Integer, primary_key=True)
@@ -910,8 +911,12 @@ def list_receipts() -> tuple[Any, int]:
     offset = request.args.get("offset", default=0, type=int) or 0
     offset = max(0, offset)
     sort_by = request.args.get("sort", default="date_desc", type=str)
+    store_filter = (request.args.get("store") or "").strip()
 
     base_query = Receipt.query.filter_by(user_id=user.id)
+
+    if store_filter:
+        base_query = base_query.filter(func.lower(Receipt.supermarket_name) == store_filter.lower())
 
     if sort_by == "date_asc":
         base_query = base_query.order_by(Receipt.receipt_date.asc().nullslast(), Receipt.id.asc())
@@ -936,6 +941,7 @@ def list_receipts() -> tuple[Any, int]:
                 "has_more": has_more,
                 "next_offset": next_offset if has_more else None,
                 "sort": sort_by,
+                "store": store_filter,
                 "receipts": [r.to_dict() for r in receipts],
             }
         ),
@@ -1095,20 +1101,52 @@ def get_available_months() -> tuple[Any, int]:
     return jsonify({"months": months_list}), 200
 
 
+@app.get("/api/items/stores")
+@jwt_required()
+def get_available_stores() -> tuple[Any, int]:
+    """Returns available store/supermarket names for filtering items."""
+    user = load_current_user()
+    stores = (
+        db.session.query(Receipt.supermarket_name)
+        .filter(
+            Receipt.user_id == user.id,
+            Receipt.supermarket_name.isnot(None),
+            Receipt.supermarket_name != "",
+        )
+        .distinct()
+        .order_by(Receipt.supermarket_name.asc())
+        .all()
+    )
+
+    seen = set()
+    store_list = []
+    for (s,) in stores:
+        if s and s.strip():
+            clean_store = s.strip()
+            key = clean_store.lower()
+            if key not in seen:
+                seen.add(key)
+                store_list.append(clean_store)
+
+    store_list.sort(key=lambda x: x.lower())
+    return jsonify({"stores": store_list}), 200
+
+
 @app.get("/api/items/search")
 @jwt_required()
 def search_items() -> tuple[Any, int]:
-    """Scalable database-level search for items across all user receipts with month filtering."""
+    """Scalable database-level search for items across all user receipts with month and store filtering."""
     user = load_current_user()
     query_str = (request.args.get("q") or "").strip()
     month_filter = (request.args.get("month") or "").strip()
+    store_filter = (request.args.get("store") or "").strip()
 
     limit = request.args.get("limit", default=20, type=int) or 20
     limit = max(1, min(limit, 100))
     offset = request.args.get("offset", default=0, type=int) or 0
     offset = max(0, offset)
 
-    # Base filter conditions
+    # Base filter conditions on ReceiptItem
     item_filters = [ReceiptItem.user_id == user.id]
 
     if query_str:
@@ -1129,7 +1167,7 @@ def search_items() -> tuple[Any, int]:
 
     # Overall totals for the active filter
     if not query_str:
-        # When viewing all items (not filtering by name), total spend is bound directly to the receipts source of truth
+        # When viewing all items (not filtering by name), total spend is bound directly to receipts source of truth
         receipt_tot_query = db.session.query(
             func.coalesce(func.sum(Receipt.total_amount), 0.0)
         ).filter(Receipt.user_id == user.id)
@@ -1138,47 +1176,55 @@ def search_items() -> tuple[Any, int]:
                 Receipt.receipt_date >= start_dt,
                 Receipt.receipt_date < end_dt,
             )
+        if store_filter:
+            receipt_tot_query = receipt_tot_query.filter(
+                func.lower(Receipt.supermarket_name) == store_filter.lower()
+            )
         total_spent = float(receipt_tot_query.scalar() or 0.0)
 
-        total_records = (
-            db.session.query(func.count(ReceiptItem.id))
-            .filter(*item_filters)
-            .scalar()
-            or 0
-        )
-    else:
-        stats_row = (
-            db.session.query(
-                func.count(ReceiptItem.id).label("total_records"),
-                func.coalesce(func.sum(ReceiptItem.price_amount), 0.0).label("total_spend"),
+        records_query = db.session.query(func.count(ReceiptItem.id)).filter(*item_filters)
+        if store_filter:
+            records_query = records_query.join(Receipt, ReceiptItem.receipt_id == Receipt.id).filter(
+                func.lower(Receipt.supermarket_name) == store_filter.lower()
             )
-            .filter(*item_filters)
-            .one()
-        )
+        total_records = records_query.scalar() or 0
+    else:
+        stats_query = db.session.query(
+            func.count(ReceiptItem.id).label("total_records"),
+            func.coalesce(func.sum(ReceiptItem.price_amount), 0.0).label("total_spend"),
+        ).filter(*item_filters)
+        if store_filter:
+            stats_query = stats_query.join(Receipt, ReceiptItem.receipt_id == Receipt.id).filter(
+                func.lower(Receipt.supermarket_name) == store_filter.lower()
+            )
+        stats_row = stats_query.one()
         total_records = stats_row.total_records or 0
         total_spent = float(stats_row.total_spend or 0.0)
 
     # Aggregated items grouped by item_name
-    agg_query = (
-        db.session.query(
-            ReceiptItem.item_name,
-            func.count(ReceiptItem.id).label("count"),
-            func.coalesce(func.sum(ReceiptItem.price_amount), 0.0).label("total_spent"),
-            func.min(ReceiptItem.price_amount).label("min_price"),
-            func.max(ReceiptItem.price_amount).label("max_price"),
-            func.avg(ReceiptItem.price_amount).label("avg_price"),
+    agg_query = db.session.query(
+        ReceiptItem.item_name,
+        func.count(ReceiptItem.id).label("count"),
+        func.coalesce(func.sum(ReceiptItem.price_amount), 0.0).label("total_spent"),
+        func.min(ReceiptItem.price_amount).label("min_price"),
+        func.max(ReceiptItem.price_amount).label("max_price"),
+        func.avg(ReceiptItem.price_amount).label("avg_price"),
+    ).filter(*item_filters)
+
+    if store_filter:
+        agg_query = agg_query.join(Receipt, ReceiptItem.receipt_id == Receipt.id).filter(
+            func.lower(Receipt.supermarket_name) == store_filter.lower()
         )
-        .filter(*item_filters)
-        .group_by(ReceiptItem.item_name)
-    )
+
+    agg_query = agg_query.group_by(ReceiptItem.item_name)
 
     # Total unique items matching filter
-    total_unique_items = (
-        db.session.query(func.count(func.distinct(ReceiptItem.item_name)))
-        .filter(*item_filters)
-        .scalar()
-        or 0
-    )
+    uniq_query = db.session.query(func.count(func.distinct(ReceiptItem.item_name))).filter(*item_filters)
+    if store_filter:
+        uniq_query = uniq_query.join(Receipt, ReceiptItem.receipt_id == Receipt.id).filter(
+            func.lower(Receipt.supermarket_name) == store_filter.lower()
+        )
+    total_unique_items = uniq_query.scalar() or 0
 
     # Database-level pagination
     paginated_rows = (
@@ -1199,6 +1245,8 @@ def search_items() -> tuple[Any, int]:
         if start_dt and end_dt:
             inst_filters.append(ReceiptItem.receipt_date >= start_dt)
             inst_filters.append(ReceiptItem.receipt_date < end_dt)
+        if store_filter:
+            inst_filters.append(func.lower(Receipt.supermarket_name) == store_filter.lower())
 
         inst_query = (
             db.session.query(
@@ -1254,6 +1302,7 @@ def search_items() -> tuple[Any, int]:
             {
                 "query": query_str,
                 "month": month_filter,
+                "store": store_filter,
                 "total_records": total_records,
                 "total_unique_items": total_unique_items,
                 "total_spend": round(total_spent, 2),

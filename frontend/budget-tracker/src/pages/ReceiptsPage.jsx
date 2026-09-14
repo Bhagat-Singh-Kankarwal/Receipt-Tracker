@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
     classNames,
     formatDate,
@@ -10,6 +10,7 @@ import {
 import { offlineDb } from '../utils/offlineDb'
 import { toast } from 'sonner'
 import { fetchApi } from '../utils/fetchApi'
+import { itemsStoresCache } from '../utils/itemsCache'
 
 
 function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
@@ -159,6 +160,8 @@ function ReceiptsPage({
     onReceiptDeleted,
     sortBy,
     setSortBy,
+    storeFilter,
+    setStoreFilter,
 }) {
     const [editingReceiptId, setEditingReceiptId] = useState(null)
     const [draftSupermarketName, setDraftSupermarketName] = useState('')
@@ -168,7 +171,43 @@ function ReceiptsPage({
     const [deletingReceiptId, setDeletingReceiptId] = useState(null)
     const [deleteError, setDeleteError] = useState('')
     const [deleteErrorReceiptId, setDeleteErrorReceiptId] = useState(null)
+    const [availableStores, setAvailableStores] = useState(() => itemsStoresCache.current || [])
     const prefetchedIdsRef = useRef(new Set())
+
+    const fetchAvailableStores = useCallback(async () => {
+        try {
+            if (!navigator.onLine) throw new Error('offline')
+            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/items/stores`)
+            if (response.ok) {
+                const data = await response.json()
+                const stores = data.stores || []
+                itemsStoresCache.current = stores
+                setAvailableStores(stores)
+                return
+            }
+        } catch {
+            // offline fallback
+        }
+        try {
+            const localReceipts = await offlineDb.getReceipts()
+            if (localReceipts && localReceipts.length > 0) {
+                const storesSet = new Set()
+                localReceipts.forEach((r) => {
+                    const s = (r.supermarket_name || r.data?.supermarket_name || '').trim()
+                    if (s) storesSet.add(s)
+                })
+                const stores = Array.from(storesSet).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))
+                itemsStoresCache.current = stores
+                setAvailableStores(stores)
+            }
+        } catch {
+            // Ignore
+        }
+    }, [apiBaseUrl])
+
+    useEffect(() => {
+        void fetchAvailableStores()
+    }, [fetchAvailableStores])
 
     function startEditing(receipt) {
         const items = Array.isArray(receipt?.data?.items) ? receipt.data.items : []
@@ -390,24 +429,45 @@ function ReceiptsPage({
                     <div>
                         <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">Receipt Ledger</p>
                         <h2 className="mt-0.5 font-headline text-2xl leading-tight text-ink sm:text-3xl">
-                            All Receipts ({totalReceiptsCount || receipts.length})
+                            {storeFilter ? `Receipts for ${storeFilter}` : 'All Receipts'} ({totalReceiptsCount || receipts.length})
                         </h2>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                        <label htmlFor="sort-select" className="text-xs font-semibold uppercase tracking-wider text-muted">
-                            Order by:
-                        </label>
-                        <select
-                            id="sort-select"
-                            value={sortBy}
-                            onChange={(e) => setSortBy(e.target.value)}
-                            className="rounded-xl border border-line bg-paper px-3 py-2 text-xs font-bold text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
-                        >
-                            <option value="date_desc">Date (Newest first)</option>
-                            <option value="date_asc">Date (Oldest first)</option>
-                            <option value="uploaded">Upload Date (Recent)</option>
-                        </select>
+                    <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                        <div className="flex items-center gap-1.5">
+                            <label htmlFor="store-filter" className="text-xs font-semibold uppercase tracking-wider text-muted">
+                                Store:
+                            </label>
+                            <select
+                                id="store-filter"
+                                value={storeFilter}
+                                onChange={(e) => setStoreFilter(e.target.value)}
+                                className="rounded-xl border border-line bg-paper px-3 py-2 text-xs font-bold text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                            >
+                                <option value="">All Stores</option>
+                                {availableStores.map((s) => (
+                                    <option key={s} value={s}>
+                                        {s}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                            <label htmlFor="sort-select" className="text-xs font-semibold uppercase tracking-wider text-muted">
+                                Order by:
+                            </label>
+                            <select
+                                id="sort-select"
+                                value={sortBy}
+                                onChange={(e) => setSortBy(e.target.value)}
+                                className="rounded-xl border border-line bg-paper px-3 py-2 text-xs font-bold text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                            >
+                                <option value="date_desc">Date (Newest first)</option>
+                                <option value="date_asc">Date (Oldest first)</option>
+                                <option value="uploaded">Upload Date (Recent)</option>
+                            </select>
+                        </div>
 
                         <button
                             type="button"
@@ -439,13 +499,52 @@ function ReceiptsPage({
                         </button>
                     </div>
                 </div>
+
+                {/* Active Store Filter Pill */}
+                {storeFilter ? (
+                    <div className="mt-3 flex items-center gap-2 border-t border-line/40 pt-2.5 text-xs">
+                        <span className="font-semibold text-muted">Active filter:</span>
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 font-bold text-primary">
+                            Store: {storeFilter}
+                            <button
+                                type="button"
+                                onClick={() => setStoreFilter('')}
+                                className="cursor-pointer hover:opacity-70 text-sm leading-none"
+                                aria-label="Remove store filter"
+                            >
+                                ×
+                            </button>
+                        </span>
+                        <button
+                            type="button"
+                            onClick={() => setStoreFilter('')}
+                            className="cursor-pointer font-bold text-muted underline hover:text-ink transition ml-1"
+                        >
+                            Clear filter
+                        </button>
+                    </div>
+                ) : null}
             </article>
 
             {/* Empty State */}
             {receipts.length === 0 && !isLoadingReceipts ? (
-                <div className="animate-enter rounded-[1.5rem] border border-dashed border-line bg-paper/80 p-10 text-center text-muted shadow-card">
-                    No receipts found yet. Upload your first receipt from the Home page.
-                </div>
+                storeFilter ? (
+                    <div className="animate-enter rounded-[1.5rem] border border-dashed border-line bg-paper/80 p-10 text-center text-muted shadow-card">
+                        <p className="font-semibold text-ink text-base">No receipts found for "{storeFilter}".</p>
+                        <p className="mt-1 text-xs">Try selecting another store or clearing the filter.</p>
+                        <button
+                            type="button"
+                            onClick={() => setStoreFilter('')}
+                            className="mt-4 inline-flex items-center rounded-xl bg-primary px-4 py-2 text-xs font-bold text-[#fff8ee] shadow-lift transition hover:bg-primary-deep"
+                        >
+                            Show All Receipts
+                        </button>
+                    </div>
+                ) : (
+                    <div className="animate-enter rounded-[1.5rem] border border-dashed border-line bg-paper/80 p-10 text-center text-muted shadow-card">
+                        No receipts found yet. Upload your first receipt from the Home page.
+                    </div>
+                )
             ) : null}
 
             {/* Receipts List */}

@@ -2,17 +2,19 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { formatMoney, normalizeCurrency, parseAmount } from '../utils/receiptHelpers'
 import { offlineDb } from '../utils/offlineDb'
 import { fetchApi } from '../utils/fetchApi'
-import { itemsCache, itemsMonthsCache } from '../utils/itemsCache'
+import { itemsCache, itemsMonthsCache, itemsStoresCache } from '../utils/itemsCache'
 
 const ITEMS_PAGE_SIZE = 20
 
 function ItemsPage({ apiBaseUrl }) {
     const [query, setQuery] = useState('')
     const [selectedMonth, setSelectedMonth] = useState('')
+    const [selectedStore, setSelectedStore] = useState('')
     const [availableMonths, setAvailableMonths] = useState(() => itemsMonthsCache.current || [])
+    const [availableStores, setAvailableStores] = useState(() => itemsStoresCache.current || [])
     const abortControllerRef = useRef(null)
 
-    const cacheKey = `${query.trim().toLowerCase()}:${selectedMonth}`
+    const cacheKey = `${query.trim().toLowerCase()}:${selectedStore.trim().toLowerCase()}:${selectedMonth}`
     const cachedEntry = itemsCache.get(cacheKey)
 
     const [itemsData, setItemsData] = useState(() => cachedEntry?.items || [])
@@ -57,6 +59,38 @@ function ItemsPage({ apiBaseUrl }) {
         }
     }, [apiBaseUrl])
 
+    const fetchAvailableStores = useCallback(async () => {
+        try {
+            if (!navigator.onLine) throw new Error('offline')
+            const response = await fetchApi(apiBaseUrl, `${apiBaseUrl}/api/items/stores`)
+            if (response.ok) {
+                const data = await response.json()
+                const stores = data.stores || []
+                itemsStoresCache.current = stores
+                setAvailableStores(stores)
+                return
+            }
+        } catch {
+            // fall through to offline fallback
+        }
+        // Offline fallback: compute stores from locally-cached receipts
+        try {
+            const localReceipts = await offlineDb.getReceipts()
+            if (localReceipts && localReceipts.length > 0) {
+                const storesSet = new Set()
+                localReceipts.forEach((r) => {
+                    const s = (r.supermarket_name || r.data?.supermarket_name || '').trim()
+                    if (s) storesSet.add(s)
+                })
+                const stores = Array.from(storesSet).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))
+                itemsStoresCache.current = stores
+                setAvailableStores(stores)
+            }
+        } catch {
+            // Non-critical, ignore
+        }
+    }, [apiBaseUrl])
+
     const searchItems = useCallback(async ({ append = false, offset = 0, isSilent = false } = {}) => {
         if (!isSilent) {
             if (append) {
@@ -82,6 +116,7 @@ function ItemsPage({ apiBaseUrl }) {
             const trimmed = query.trim()
             if (trimmed) params.set('q', trimmed)
             if (selectedMonth) params.set('month', selectedMonth)
+            if (selectedStore) params.set('store', selectedStore)
             params.set('limit', String(ITEMS_PAGE_SIZE))
             params.set('offset', String(offset))
 
@@ -108,13 +143,13 @@ function ItemsPage({ apiBaseUrl }) {
             if (append) {
                 setItemsData((currentValue) => [...currentValue, ...nextItems])
             } else {
-                // Save initial page in cache
-                const key = `${trimmed.toLowerCase()}:${selectedMonth}`
+                // Save initial page in multi-key in-memory cache
+                const key = `${trimmed.toLowerCase()}:${selectedStore.trim().toLowerCase()}:${selectedMonth}`
                 itemsCache.set(key, { items: nextItems, stats: nextStats })
                 setItemsData(nextItems)
 
                 // Persist default (unfiltered) view to IndexedDB for instant offline loading
-                if (!trimmed && !selectedMonth) {
+                if (!trimmed && !selectedMonth && !selectedStore) {
                     void offlineDb.saveItemsSummary({
                         items: nextItems,
                         stats: nextStats,
@@ -133,9 +168,10 @@ function ItemsPage({ apiBaseUrl }) {
             }
 
             const trimmed = query.trim().toLowerCase()
+            const trimmedStore = selectedStore.trim().toLowerCase()
 
             // 1. If viewing default view offline, try loading saved items summary from IndexedDB first
-            if (!trimmed && !selectedMonth && !append) {
+            if (!trimmed && !selectedMonth && !selectedStore && !append) {
                 try {
                     const cachedSaved = await offlineDb.getItemsSummary()
                     if (cachedSaved && Array.isArray(cachedSaved.items) && cachedSaved.items.length > 0) {
@@ -162,12 +198,14 @@ function ItemsPage({ apiBaseUrl }) {
                     const rMonth = String(rDate).slice(0, 7)
                     if (selectedMonth && rMonth !== selectedMonth) return
 
+                    const store = (r.supermarket_name || r.data?.supermarket_name || 'Unknown').trim()
+                    if (trimmedStore && store.toLowerCase() !== trimmedStore) return
+
                     // Check both normalized r.items (from ReceiptItem DB rows) and raw r.data.items
                     const items = Array.isArray(r.items) && r.items.length > 0
                         ? r.items
                         : (Array.isArray(r.data?.items) ? r.data.items : [])
 
-                    const store = r.supermarket_name || r.data?.supermarket_name || 'Unknown'
                     const currency = normalizeCurrency(r.currency || r.data?.currency || 'EUR')
 
                     items.forEach((it) => {
@@ -230,9 +268,9 @@ function ItemsPage({ apiBaseUrl }) {
                     })
                     .sort((a, b) => b.total_spent - a.total_spent)
 
-                // Calculate total spend: when unfiltered, match receipt total_amount sum exactly
+                // Calculate total spend: when unfiltered by name, match receipt total_amount sum exactly
                 let totalSpend = 0
-                if (!trimmed && !selectedMonth) {
+                if (!trimmed && !selectedMonth && !selectedStore) {
                     totalSpend = Math.round(
                         localReceipts.reduce((acc, r) => {
                             const val = typeof r.total_amount === 'number' && !Number.isNaN(r.total_amount)
@@ -240,6 +278,23 @@ function ItemsPage({ apiBaseUrl }) {
                                 : parseAmount(r?.data?.total) || 0
                             return acc + val
                         }, 0) * 100
+                    ) / 100
+                } else if (!trimmed && selectedStore) {
+                    // Match receipts for this specific store (and month if set)
+                    totalSpend = Math.round(
+                        localReceipts
+                            .filter((r) => {
+                                const store = (r.supermarket_name || r.data?.supermarket_name || '').trim().toLowerCase()
+                                const rMonth = String(r.receipt_date || r.data?.date || r.created_at || '').slice(0, 7)
+                                if (selectedMonth && rMonth !== selectedMonth) return false
+                                return store === trimmedStore
+                            })
+                            .reduce((acc, r) => {
+                                const val = typeof r.total_amount === 'number' && !Number.isNaN(r.total_amount)
+                                    ? r.total_amount
+                                    : parseAmount(r?.data?.total) || 0
+                                return acc + val
+                            }, 0) * 100
                     ) / 100
                 } else {
                     totalSpend = Math.round(itemsList.reduce((acc, curr) => acc + curr.total_spent, 0) * 100) / 100
@@ -274,7 +329,7 @@ function ItemsPage({ apiBaseUrl }) {
                 setIsLoading(false)
             }
         }
-    }, [apiBaseUrl, query, selectedMonth])
+    }, [apiBaseUrl, query, selectedStore, selectedMonth])
 
     const loadMoreItems = useCallback(async () => {
         if (isLoading || isLoadingMoreItems || !hasMoreItems) {
@@ -285,10 +340,11 @@ function ItemsPage({ apiBaseUrl }) {
 
     useEffect(() => {
         void fetchAvailableMonths()
-    }, [fetchAvailableMonths])
+        void fetchAvailableStores()
+    }, [fetchAvailableMonths, fetchAvailableStores])
 
     useEffect(() => {
-        const key = `${query.trim().toLowerCase()}:${selectedMonth}`
+        const key = `${query.trim().toLowerCase()}:${selectedStore.trim().toLowerCase()}:${selectedMonth}`
         const hasCache = itemsCache.has(key)
 
         if (hasCache) {
@@ -311,7 +367,7 @@ function ItemsPage({ apiBaseUrl }) {
                 abortControllerRef.current.abort()
             }
         }
-    }, [searchItems, query, selectedMonth])
+    }, [searchItems, query, selectedStore, selectedMonth])
 
     return (
         <section className="mt-6 space-y-6">
@@ -326,7 +382,7 @@ function ItemsPage({ apiBaseUrl }) {
                     </div>
                 </div>
 
-                <div className="mt-5 grid gap-3 sm:grid-cols-[1fr_14rem]">
+                <div className="mt-5 grid gap-3 sm:grid-cols-[1fr_13rem_11rem]">
                     <div className="relative">
                         <input
                             type="text"
@@ -347,6 +403,19 @@ function ItemsPage({ apiBaseUrl }) {
                     </div>
 
                     <select
+                        value={selectedStore}
+                        onChange={(e) => setSelectedStore(e.target.value)}
+                        className="rounded-xl border border-line bg-paper px-3 py-3 text-sm text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
+                    >
+                        <option value="">All Stores</option>
+                        {availableStores.map((s) => (
+                            <option key={s} value={s}>
+                                {s}
+                            </option>
+                        ))}
+                    </select>
+
+                    <select
                         value={selectedMonth}
                         onChange={(e) => setSelectedMonth(e.target.value)}
                         className="rounded-xl border border-line bg-paper px-3 py-3 text-sm text-ink outline-none transition focus:border-primary focus:ring-2 focus:ring-highlight/35"
@@ -359,6 +428,63 @@ function ItemsPage({ apiBaseUrl }) {
                         ))}
                     </select>
                 </div>
+
+                {/* Active Filter Pills */}
+                {(query || selectedStore || selectedMonth) ? (
+                    <div className="mt-3 flex flex-wrap items-center gap-2 pt-1 border-t border-line/50">
+                        <span className="text-xs font-semibold text-muted">Active filters:</span>
+                        {selectedStore ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs font-bold text-primary">
+                                Store: {selectedStore}
+                                <button
+                                    type="button"
+                                    onClick={() => setSelectedStore('')}
+                                    className="cursor-pointer hover:opacity-70 text-sm leading-none"
+                                    aria-label="Remove store filter"
+                                >
+                                    ×
+                                </button>
+                            </span>
+                        ) : null}
+                        {selectedMonth ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs font-bold text-primary">
+                                Month: {selectedMonth}
+                                <button
+                                    type="button"
+                                    onClick={() => setSelectedMonth('')}
+                                    className="cursor-pointer hover:opacity-70 text-sm leading-none"
+                                    aria-label="Remove month filter"
+                                >
+                                    ×
+                                </button>
+                            </span>
+                        ) : null}
+                        {query ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs font-bold text-primary">
+                                Search: "{query}"
+                                <button
+                                    type="button"
+                                    onClick={() => setQuery('')}
+                                    className="cursor-pointer hover:opacity-70 text-sm leading-none"
+                                    aria-label="Remove search filter"
+                                >
+                                    ×
+                                </button>
+                            </span>
+                        ) : null}
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setQuery('')
+                                setSelectedStore('')
+                                setSelectedMonth('')
+                            }}
+                            className="cursor-pointer text-xs font-bold text-muted underline hover:text-ink transition ml-1"
+                        >
+                            Reset all
+                        </button>
+                    </div>
+                ) : null}
 
                 {/* Summary Strip */}
                 <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl border border-line/70 bg-surface/80 p-3 text-center sm:gap-4">

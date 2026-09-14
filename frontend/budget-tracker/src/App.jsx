@@ -53,6 +53,7 @@ function BudgetTrackerContent({ apiBaseUrl }) {
     const [receipts, setReceipts] = useState([])
     const [totalReceiptsCount, setTotalReceiptsCount] = useState(0)
     const [sortBy, setSortBy] = useState('date_desc')
+    const [storeFilter, setStoreFilter] = useState('')
     const [isLoadingReceipts, setIsLoadingReceipts] = useState(false)
     const [isLoadingMoreReceipts, setIsLoadingMoreReceipts] = useState(false)
     const [hasMoreReceipts, setHasMoreReceipts] = useState(false)
@@ -85,9 +86,17 @@ function BudgetTrackerContent({ apiBaseUrl }) {
 
         try {
             if (!navigator.onLine) throw new Error('offline')
+            const params = new URLSearchParams({
+                limit: String(RECEIPT_PAGE_SIZE),
+                offset: String(offset),
+                sort: sortBy,
+            })
+            if (storeFilter) {
+                params.set('store', storeFilter)
+            }
             const response = await fetchApi(
                 apiBaseUrl,
-                `${apiBaseUrl}/api/receipts?limit=${RECEIPT_PAGE_SIZE}&offset=${offset}&sort=${sortBy}`,
+                `${apiBaseUrl}/api/receipts?${params.toString()}`,
             )
             const payload = await response.json().catch(() => ({}))
 
@@ -116,7 +125,9 @@ function BudgetTrackerContent({ apiBaseUrl }) {
                 })
             } else {
                 setReceipts(nextReceipts)
-                void offlineDb.saveReceipts(nextReceipts)
+                if (!storeFilter) {
+                    void offlineDb.saveReceipts(nextReceipts)
+                }
                 setSelectedReceiptId((currentValue) => {
                     if (currentValue && nextReceipts.some((entry) => entry.id === currentValue)) {
                         return currentValue
@@ -131,7 +142,15 @@ function BudgetTrackerContent({ apiBaseUrl }) {
             // Offline fallback: load cached receipts from IndexedDB
             const cached = await offlineDb.getReceipts()
             if (cached && cached.length > 0) {
-                setReceipts(cached)
+                const filtered = storeFilter
+                    ? cached.filter((r) => {
+                        const s = (r.supermarket_name || r.data?.supermarket_name || '').trim().toLowerCase()
+                        return s === storeFilter.trim().toLowerCase()
+                    })
+                    : cached
+                setReceipts(filtered)
+                setTotalReceiptsCount(filtered.length)
+                setHasMoreReceipts(false)
             } else {
                 toast.error(requestError.message || 'Unable to load receipts')
             }
@@ -142,7 +161,7 @@ function BudgetTrackerContent({ apiBaseUrl }) {
                 setIsLoadingReceipts(false)
             }
         }
-    }, [apiBaseUrl, sortBy])
+    }, [apiBaseUrl, sortBy, storeFilter])
 
     const refreshReceipts = useCallback(async () => {
         await loadReceipts({ append: false, offset: 0 })
@@ -202,7 +221,7 @@ function BudgetTrackerContent({ apiBaseUrl }) {
         void checkHealth()
         void refreshReceipts()
         void syncAllReceiptsOffline()
-    }, [checkHealth, isAuthorized, refreshReceipts, sortBy, syncAllReceiptsOffline])
+    }, [checkHealth, isAuthorized, refreshReceipts, sortBy, storeFilter, syncAllReceiptsOffline])
 
     const processUpload = useCallback(async (queuedUpload, force = false) => {
         setActiveUpload({ id: queuedUpload.id, fileName: queuedUpload.file.name })
@@ -561,6 +580,8 @@ function BudgetTrackerContent({ apiBaseUrl }) {
                                     onReceiptDeleted={handleReceiptDeleted}
                                     sortBy={sortBy}
                                     setSortBy={setSortBy}
+                                    storeFilter={storeFilter}
+                                    setStoreFilter={setStoreFilter}
                                 />
                             }
                         />
