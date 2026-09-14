@@ -139,8 +139,8 @@ function BudgetTrackerContent({ apiBaseUrl }) {
             setHasMoreReceipts(resolvedHasMore)
             setNextReceiptsOffset(resolvedNextOffset)
         } catch (requestError) {
-            // Offline fallback: load cached receipts from IndexedDB
-            const cached = await offlineDb.getReceipts()
+            // Offline fallback: load cached receipts from IndexedDB with sorting applied
+            const cached = await offlineDb.getReceipts(sortBy)
             if (cached && cached.length > 0) {
                 const filtered = storeFilter
                     ? cached.filter((r) => {
@@ -152,7 +152,12 @@ function BudgetTrackerContent({ apiBaseUrl }) {
                 setTotalReceiptsCount(filtered.length)
                 setHasMoreReceipts(false)
             } else {
-                toast.error(requestError.message || 'Unable to load receipts')
+                setReceipts([])
+                setTotalReceiptsCount(0)
+                setHasMoreReceipts(false)
+                if (navigator.onLine && requestError.message !== 'offline') {
+                    toast.error(requestError.message || 'Unable to load receipts')
+                }
             }
         } finally {
             if (append) {

@@ -37,7 +37,10 @@ function AuthenticatedReceiptImage({ receipt, apiBaseUrl }) {
             try {
                 const cachedBlob = await offlineDb.getReceiptImage(receipt.id)
                 if (cachedBlob && isActive) {
-                    const cachedObjectUrl = URL.createObjectURL(cachedBlob)
+                    const safeBlob = cachedBlob instanceof Blob
+                        ? cachedBlob
+                        : new Blob([cachedBlob], { type: receipt.mime_type || 'image/jpeg' })
+                    const cachedObjectUrl = URL.createObjectURL(safeBlob)
                     objectUrlRef.current = cachedObjectUrl
                     setImageUrl(cachedObjectUrl)
                     setIsLoadingImage(false)
@@ -190,9 +193,10 @@ function ReceiptsPage({
         }
         try {
             const localReceipts = await offlineDb.getReceipts()
-            if (localReceipts && localReceipts.length > 0) {
+            const sourceList = localReceipts && localReceipts.length > 0 ? localReceipts : receipts
+            if (sourceList && sourceList.length > 0) {
                 const storesSet = new Set()
-                localReceipts.forEach((r) => {
+                sourceList.forEach((r) => {
                     const s = (r.supermarket_name || r.data?.supermarket_name || '').trim()
                     if (s) storesSet.add(s)
                 })
@@ -203,23 +207,47 @@ function ReceiptsPage({
         } catch {
             // Ignore
         }
-    }, [apiBaseUrl])
+    }, [apiBaseUrl, receipts])
 
     useEffect(() => {
         void fetchAvailableStores()
     }, [fetchAvailableStores])
 
+    // Keep store list responsive when receipts change offline
+    useEffect(() => {
+        if (!Array.isArray(receipts) || receipts.length === 0) return
+        const set = new Set(availableStores)
+        let changed = false
+        receipts.forEach((r) => {
+            const s = (r.supermarket_name || r.data?.supermarket_name || '').trim()
+            if (s && !set.has(s)) {
+                set.add(s)
+                changed = true
+            }
+        })
+        if (changed) {
+            const updated = Array.from(set).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))
+            itemsStoresCache.current = updated
+            setAvailableStores(updated)
+        }
+    }, [receipts, availableStores])
+
     function startEditing(receipt) {
-        const items = Array.isArray(receipt?.data?.items) ? receipt.data.items : []
+        const rawItems = Array.isArray(receipt?.data?.items) && receipt.data.items.length > 0
+            ? receipt.data.items
+            : Array.isArray(receipt?.items)
+            ? receipt.items
+            : []
+
         const initialItems =
-            items.length > 0
-                ? items.map((item) => ({
-                    item: String(item?.item || ''),
-                    price: String(item?.price || ''),
+            rawItems.length > 0
+                ? rawItems.map((item) => ({
+                    item: String(item?.item || item?.item_name || ''),
+                    price: String(item?.price != null ? item.price : (item?.price_raw != null ? item.price_raw : (item?.price_amount != null ? item.price_amount : ''))),
                 }))
                 : [{ item: '', price: '' }]
 
-        setDraftSupermarketName(String(receipt?.data?.supermarket_name || ''))
+        setDraftSupermarketName(String(receipt?.supermarket_name || receipt?.data?.supermarket_name || ''))
         setDraftItems(initialItems)
         setEditError('')
         setEditingReceiptId(receipt.id)
@@ -309,6 +337,8 @@ function ReceiptsPage({
             if (targetReceipt) {
                 const updatedReceipt = {
                     ...targetReceipt,
+                    supermarket_name: normalizedSupermarketName,
+                    total_amount: computedTotalAmount,
                     data: {
                         ...(targetReceipt.data || {}),
                         supermarket_name: normalizedSupermarketName,
@@ -392,7 +422,7 @@ function ReceiptsPage({
         if (!Array.isArray(receipts) || receipts.length === 0) return
 
         const abortController = new AbortController()
-        const topReceipts = receipts.slice(0, 5)
+        const topReceipts = receipts.slice(0, 15)
 
         for (const r of topReceipts) {
             if (!r?.id || prefetchedIdsRef.current.has(r.id)) continue
@@ -552,7 +582,15 @@ function ReceiptsPage({
                 {receipts.map((receipt, index) => {
                     const isSelected = selectedReceiptId === receipt.id
                     const isEditing = editingReceiptId === receipt.id
-                    const items = Array.isArray(receipt?.data?.items) ? receipt.data.items : []
+                    const rawItems = Array.isArray(receipt?.data?.items) && receipt.data.items.length > 0
+                        ? receipt.data.items
+                        : Array.isArray(receipt?.items)
+                        ? receipt.items
+                        : []
+                    const items = rawItems.map((it) => ({
+                        item: it?.item || it?.item_name || 'Unnamed item',
+                        price: it?.price != null ? String(it.price) : (it?.price_raw != null ? String(it.price_raw) : (it?.price_amount != null ? String(it.price_amount) : '-')),
+                    }))
 
                     return (
                         <article
@@ -598,14 +636,14 @@ function ReceiptsPage({
                                         <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted">
                                             Receipt #{receipt.id}
                                         </p>
-                                        {receipt.receipt_date ? (
+                                        {(receipt.receipt_date || receipt.data?.date) ? (
                                             <span className="rounded-full border border-line/70 bg-surface px-2 py-0.5 text-[10px] font-semibold text-muted">
-                                                {formatDate(receipt.receipt_date)}
+                                                {formatDate(receipt.receipt_date || receipt.data?.date)}
                                             </span>
                                         ) : null}
                                     </div>
                                     <h3 className="mt-1 text-base font-bold text-ink sm:text-lg">
-                                        {receipt.data?.supermarket_name || 'Unknown supermarket'}
+                                        {receipt.supermarket_name || receipt.data?.supermarket_name || 'Unknown supermarket'}
                                     </h3>
                                     <p className="mt-1 text-sm text-muted">{receiptNarrative(receipt)}</p>
                                 </div>
@@ -651,15 +689,17 @@ function ReceiptsPage({
                                         <p className="text-sm text-muted">
                                             Date:{' '}
                                             <span className="font-semibold text-ink">
-                                                {formatDate(receipt.data?.date || receipt.created_at)}
+                                                {formatDate(receipt.receipt_date || receipt.data?.date || receipt.created_at)}
                                             </span>
                                         </p>
                                         <p className="mt-1 text-sm text-muted">
                                             Total:{' '}
                                             <span className="font-semibold text-ink">
                                                 {formatMoney(
-                                                    parseAmount(receipt.data?.total),
-                                                    normalizeCurrency(receipt.data?.currency),
+                                                    typeof receipt.total_amount === 'number' && Number.isFinite(receipt.total_amount)
+                                                        ? receipt.total_amount
+                                                        : parseAmount(receipt.data?.total),
+                                                    normalizeCurrency(receipt.currency || receipt.data?.currency),
                                                 )}
                                             </span>
                                         </p>
@@ -702,7 +742,7 @@ function ReceiptsPage({
                                                 <>
                                                     <div className="rounded-lg border border-line/80 bg-paper px-3 py-2">
                                                         <label className="text-xs font-semibold uppercase tracking-[0.15em] text-muted">
-                                                            Supermarket name
+                                                             Supermarket name
                                                         </label>
                                                         <input
                                                             type="text"
@@ -762,7 +802,7 @@ function ReceiptsPage({
                                                                         const val = parseAmount(curr.price)
                                                                         return acc + (Number.isFinite(val) ? val : 0)
                                                                     }, 0),
-                                                                    normalizeCurrency(receipt.data?.currency),
+                                                                    normalizeCurrency(receipt.currency || receipt.data?.currency),
                                                                 )}
                                                             </span>
                                                         </div>

@@ -164,9 +164,12 @@ export function monthLabel(monthKey) {
 
 export function receiptNarrative(receipt) {
   const data = receipt?.data || {};
-  const currency = normalizeCurrency(data.currency);
-  const amount = parseAmount(data.total);
-  const tripDate = formatDate(data.date || receipt.created_at);
+  const currency = normalizeCurrency(receipt?.currency || data.currency);
+  const amount =
+    typeof receipt?.total_amount === "number" && Number.isFinite(receipt.total_amount)
+      ? receipt.total_amount
+      : parseAmount(data.total);
+  const tripDate = formatDate(receipt?.receipt_date || data.date || receipt?.created_at);
 
   return `${tripDate}. ${formatMoney(amount, currency)}`;
 }

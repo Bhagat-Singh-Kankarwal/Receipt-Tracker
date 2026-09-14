@@ -1,5 +1,5 @@
 // Local database layer for Offline-First capability using IndexedDB with localStorage fallback
-import { parseAmount } from './receiptHelpers'
+import { normalizeCurrency, parseAmount } from './receiptHelpers'
 
 const DB_NAME = 'ReceiptTrackerOfflineDB'
 const DB_VERSION = 3
@@ -80,37 +80,107 @@ const LOCAL_STORAGE_KEYS = {
 }
 
 function normalizeReceiptForCache(receipt) {
-    if (!receipt || !receipt.id) return null
-    const clean = { ...receipt }
-
-    // Ensure data is parsed object
-    if (typeof clean.data === 'string') {
+    if (!receipt) return null
+    let target = receipt
+    if (typeof target === 'string') {
         try {
-            clean.data = JSON.parse(clean.data)
+            target = JSON.parse(target)
         } catch {
-            clean.data = {}
+            return null
         }
-    } else if (!clean.data || typeof clean.data !== 'object') {
-        clean.data = {}
+    }
+    if (!target || typeof target !== 'object' || target.id == null) return null
+
+    const clean = { ...target }
+
+    // Ensure data is parsed object, safely handling nested/double-encoded JSON strings
+    let parsedData = clean.data
+    while (typeof parsedData === 'string') {
+        try {
+            const next = JSON.parse(parsedData)
+            parsedData = next
+        } catch {
+            break
+        }
+    }
+    if (!parsedData || typeof parsedData !== 'object' || Array.isArray(parsedData)) {
+        parsedData = {}
+    }
+    clean.data = { ...parsedData }
+
+    // 1. Supermarket Name: bidirectional sync
+    const storeName = (clean.supermarket_name || clean.data.supermarket_name || '').trim() || null
+    clean.supermarket_name = storeName
+    clean.data.supermarket_name = storeName || ''
+
+    // 2. Total Amount: bidirectional sync
+    let numericTotal = null
+    if (typeof clean.total_amount === 'number' && Number.isFinite(clean.total_amount)) {
+        numericTotal = clean.total_amount
+    } else if (clean.data.total != null) {
+        const parsed = parseAmount(clean.data.total)
+        numericTotal = Number.isFinite(parsed) ? parsed : null
+    }
+    clean.total_amount = numericTotal
+    if (clean.data.total == null || clean.data.total === '') {
+        clean.data.total = numericTotal != null ? numericTotal.toFixed(2) : ''
     }
 
-    // Ensure total_amount is a valid numeric float
-    if (typeof clean.total_amount !== 'number' || Number.isNaN(clean.total_amount)) {
-        const parsed = parseAmount(clean.data?.total)
-        clean.total_amount = Number.isFinite(parsed) ? parsed : null
+    // 3. Currency: bidirectional sync
+    const safeCurrency = normalizeCurrency(clean.currency || clean.data.currency)
+    clean.currency = safeCurrency
+    clean.data.currency = safeCurrency
+
+    // 4. Date: bidirectional sync
+    const safeDate = clean.receipt_date || clean.data.date || (clean.created_at ? String(clean.created_at).slice(0, 10) : null)
+    clean.receipt_date = safeDate
+    clean.data.date = clean.data.date || safeDate || ''
+
+    // 5. Items: ensure clean.data.items is an array and properly synchronized with clean.items
+    let itemsArr = []
+    if (typeof clean.data.items === 'string') {
+        try {
+            const parsedItems = JSON.parse(clean.data.items)
+            if (Array.isArray(parsedItems)) itemsArr = parsedItems
+        } catch {
+            itemsArr = []
+        }
+    } else if (Array.isArray(clean.data.items)) {
+        itemsArr = clean.data.items
     }
 
-    // Ensure supermarket_name
-    if (!clean.supermarket_name) {
-        clean.supermarket_name = (clean.data?.supermarket_name || '').trim() || null
+    if (itemsArr.length === 0 && Array.isArray(clean.items) && clean.items.length > 0) {
+        itemsArr = clean.items.map((it) => ({
+            item: it.item_name || it.item || 'Unnamed item',
+            price: it.price_raw || (it.price_amount != null ? String(it.price_amount) : '') || it.price || '',
+        }))
     }
 
-    // Ensure currency
-    if (!clean.currency) {
-        clean.currency = clean.data?.currency || 'EUR'
-    }
+    clean.data.items = itemsArr.map((it) => ({
+        item: String(it?.item || it?.item_name || '').trim() || 'Unnamed item',
+        price: String(it?.price != null ? it.price : (it?.price_raw != null ? it.price_raw : (it?.price_amount != null ? it.price_amount : ''))).trim(),
+    }))
 
     return clean
+}
+
+function sortReceiptsList(list, sortBy = 'date_desc') {
+    return [...list].sort((a, b) => {
+        if (sortBy === 'date_asc') {
+            const dateA = new Date(a.receipt_date || a.data?.date || a.created_at || 0).getTime()
+            const dateB = new Date(b.receipt_date || b.data?.date || b.created_at || 0).getTime()
+            return dateA !== dateB ? dateA - dateB : (a.id || 0) - (b.id || 0)
+        }
+        if (sortBy === 'uploaded') {
+            const timeA = new Date(a.created_at || 0).getTime()
+            const timeB = new Date(b.created_at || 0).getTime()
+            return timeA !== timeB ? timeB - timeA : (b.id || 0) - (a.id || 0)
+        }
+        // Default: date_desc (matches backend: receipt_date.desc().nullslast(), id.desc())
+        const dateA = new Date(a.receipt_date || a.data?.date || a.created_at || 0).getTime()
+        const dateB = new Date(b.receipt_date || b.data?.date || b.created_at || 0).getTime()
+        return dateA !== dateB ? dateB - dateA : (b.id || 0) - (a.id || 0)
+    })
 }
 
 export const offlineDb = {
@@ -183,8 +253,8 @@ export const offlineDb = {
             } else {
                 // Fallback: merge with existing localStorage
                 const existingFallback = JSON.parse(localStorage.getItem(LOCAL_STORAGE_KEYS.RECEIPTS) || '[]')
-                const map = new Map(existingFallback.map((r) => [r.id, r]))
-                normalizedList.forEach((r) => map.set(r.id, r))
+                const map = new Map(existingFallback.map((r) => [String(r.id), r]))
+                normalizedList.forEach((r) => map.set(String(r.id), r))
                 localStorage.setItem(LOCAL_STORAGE_KEYS.RECEIPTS, JSON.stringify(Array.from(map.values())))
             }
         } catch (e) {
@@ -192,7 +262,7 @@ export const offlineDb = {
         }
     },
 
-    async getReceipts() {
+    async getReceipts(sortBy = 'date_desc') {
         try {
             const db = await openDB()
             if (db) {
@@ -202,18 +272,21 @@ export const offlineDb = {
                     req.onsuccess = () => resolve(req.result)
                     req.onerror = () => resolve(null)
                 })
-                if (res && res.length > 0) {
-                    // Sort by receipt_date or created_at desc
-                    return res
-                        .map(normalizeReceiptForCache)
-                        .filter(Boolean)
-                        .sort((a, b) => new Date(b.created_at || b.receipt_date || 0) - new Date(a.created_at || a.receipt_date || 0))
+                if (Array.isArray(res) && res.length > 0) {
+                    const normalized = res.map(normalizeReceiptForCache).filter(Boolean)
+                    return sortReceiptsList(normalized, sortBy)
                 }
-            } else {
-                const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.RECEIPTS)
-                if (fallback) {
+            }
+            const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.RECEIPTS)
+            if (fallback) {
+                try {
                     const parsed = JSON.parse(fallback)
-                    return Array.isArray(parsed) ? parsed.map(normalizeReceiptForCache).filter(Boolean) : []
+                    if (Array.isArray(parsed) && parsed.length > 0) {
+                        const normalized = parsed.map(normalizeReceiptForCache).filter(Boolean)
+                        return sortReceiptsList(normalized, sortBy)
+                    }
+                } catch {
+                    // Ignore JSON parse error on fallback
                 }
             }
         } catch (e) {
@@ -223,7 +296,7 @@ export const offlineDb = {
     },
 
     async saveSingleReceipt(receipt) {
-        if (!receipt || !receipt.id) return
+        if (!receipt || receipt.id == null) return
         const normalized = normalizeReceiptForCache(receipt)
         if (!normalized) return
 
@@ -235,7 +308,7 @@ export const offlineDb = {
             } else {
                 const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.RECEIPTS)
                 const list = fallback ? JSON.parse(fallback) : []
-                const existingIdx = list.findIndex((r) => r.id === normalized.id)
+                const existingIdx = list.findIndex((r) => String(r.id) === String(normalized.id))
                 if (existingIdx >= 0) {
                     list[existingIdx] = normalized
                 } else {
@@ -249,17 +322,22 @@ export const offlineDb = {
     },
 
     async deleteSingleReceipt(receiptId) {
-        if (!receiptId) return
+        if (receiptId == null) return
         try {
             const db = await openDB()
             if (db) {
                 const tx = db.transaction(STORES.RECEIPTS, 'readwrite')
-                tx.objectStore(STORES.RECEIPTS).delete(receiptId)
+                const store = tx.objectStore(STORES.RECEIPTS)
+                const numId = Number(receiptId)
+                if (!Number.isNaN(numId)) {
+                    store.delete(numId)
+                }
+                store.delete(String(receiptId))
             } else {
                 const fallback = localStorage.getItem(LOCAL_STORAGE_KEYS.RECEIPTS)
                 if (fallback) {
                     const list = JSON.parse(fallback)
-                    const filtered = list.filter((r) => r.id !== receiptId)
+                    const filtered = list.filter((r) => String(r.id) !== String(receiptId))
                     localStorage.setItem(LOCAL_STORAGE_KEYS.RECEIPTS, JSON.stringify(filtered))
                 }
             }
@@ -505,12 +583,14 @@ export const offlineDb = {
 
     // --- RECEIPT IMAGES CACHING ---
     async saveReceiptImage(receiptId, blob) {
-        if (!receiptId || !blob) return
+        if (receiptId == null || !blob) return
         try {
             const db = await openDB()
             if (db) {
                 const tx = db.transaction(STORES.IMAGES, 'readwrite')
-                tx.objectStore(STORES.IMAGES).put({ id: receiptId, blob, timestamp: Date.now() })
+                const numId = Number(receiptId)
+                const recordId = !Number.isNaN(numId) ? numId : receiptId
+                tx.objectStore(STORES.IMAGES).put({ id: recordId, blob, timestamp: Date.now() })
             }
         } catch (e) {
             console.error('Failed to save receipt image offline', e)
@@ -518,16 +598,27 @@ export const offlineDb = {
     },
 
     async getReceiptImage(receiptId) {
-        if (!receiptId) return null
+        if (receiptId == null) return null
         try {
             const db = await openDB()
             if (db) {
                 const tx = db.transaction(STORES.IMAGES, 'readonly')
-                const req = tx.objectStore(STORES.IMAGES).get(receiptId)
-                const res = await new Promise((resolve) => {
+                const store = tx.objectStore(STORES.IMAGES)
+                const numId = Number(receiptId)
+                const key = !Number.isNaN(numId) ? numId : receiptId
+                let req = store.get(key)
+                let res = await new Promise((resolve) => {
                     req.onsuccess = () => resolve(req.result)
                     req.onerror = () => resolve(null)
                 })
+                if (!res?.blob && !Number.isNaN(numId)) {
+                    // Try fallback with string representation
+                    const reqStr = store.get(String(receiptId))
+                    res = await new Promise((resolve) => {
+                        reqStr.onsuccess = () => resolve(reqStr.result)
+                        reqStr.onerror = () => resolve(null)
+                    })
+                }
                 if (res?.blob) return res.blob
             }
         } catch (e) {
@@ -537,12 +628,17 @@ export const offlineDb = {
     },
 
     async deleteReceiptImage(receiptId) {
-        if (!receiptId) return
+        if (receiptId == null) return
         try {
             const db = await openDB()
             if (db) {
                 const tx = db.transaction(STORES.IMAGES, 'readwrite')
-                tx.objectStore(STORES.IMAGES).delete(receiptId)
+                const store = tx.objectStore(STORES.IMAGES)
+                const numId = Number(receiptId)
+                if (!Number.isNaN(numId)) {
+                    store.delete(numId)
+                }
+                store.delete(String(receiptId))
             }
         } catch (e) {
             console.error('Failed to delete offline receipt image', e)
