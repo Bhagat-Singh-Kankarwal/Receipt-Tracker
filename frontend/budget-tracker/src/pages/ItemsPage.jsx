@@ -144,7 +144,7 @@ function ItemsPage({ apiBaseUrl }) {
                 setItemsData((currentValue) => [...currentValue, ...nextItems])
             } else {
                 // Save initial page in multi-key in-memory cache
-                const key = `${trimmed.toLowerCase()}:${selectedStore.trim().toLowerCase()}:${selectedMonth}`
+                const key = `${trimmed.normalize('NFC').toLowerCase()}:${selectedStore.trim().normalize('NFC').toLowerCase()}:${selectedMonth}`
                 itemsCache.set(key, { items: nextItems, stats: nextStats })
                 setItemsData(nextItems)
 
@@ -167,8 +167,8 @@ function ItemsPage({ apiBaseUrl }) {
                 return
             }
 
-            const trimmed = query.trim().toLowerCase()
-            const trimmedStore = selectedStore.trim().toLowerCase()
+            const trimmed = query.trim().normalize('NFC').toLowerCase()
+            const trimmedStore = selectedStore.trim().normalize('NFC').toLowerCase()
 
             // 1. If viewing default view offline, try loading saved items summary from IndexedDB first
             if (!trimmed && !selectedMonth && !selectedStore && !append) {
@@ -198,8 +198,8 @@ function ItemsPage({ apiBaseUrl }) {
                     const rMonth = String(rDate).slice(0, 7)
                     if (selectedMonth && rMonth !== selectedMonth) return
 
-                    const store = (r.supermarket_name || r.data?.supermarket_name || 'Unknown').trim()
-                    if (trimmedStore && store.toLowerCase() !== trimmedStore) return
+                    const store = (r.supermarket_name || r.data?.supermarket_name || 'Unknown').trim().normalize('NFC').toLowerCase()
+                    if (trimmedStore && store !== trimmedStore) return
 
                     // Check both normalized r.items (from ReceiptItem DB rows) and raw r.data.items
                     const items = Array.isArray(r.items) && r.items.length > 0
@@ -284,7 +284,7 @@ function ItemsPage({ apiBaseUrl }) {
                     totalSpend = Math.round(
                         localReceipts
                             .filter((r) => {
-                                const store = (r.supermarket_name || r.data?.supermarket_name || '').trim().toLowerCase()
+                                const store = (r.supermarket_name || r.data?.supermarket_name || '').trim().normalize('NFC').toLowerCase()
                                 const rMonth = String(r.receipt_date || r.data?.date || r.created_at || '').slice(0, 7)
                                 if (selectedMonth && rMonth !== selectedMonth) return false
                                 return store === trimmedStore

@@ -5,6 +5,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 import uuid
 from io import BytesIO
 from datetime import datetime, date, timezone, timedelta
@@ -63,7 +64,7 @@ JSON Structure:
 
 ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
-DEFAULT_MODEL = "qwen/qwen3.6-27b"
+DEFAULT_MODEL = "qwen/qwen3.8-27b"
 JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", "75"))
 MAX_IMAGE_DIMENSION = int(os.getenv("MAX_IMAGE_DIMENSION", "800"))
 ALLOWED_ORIGIN = (os.getenv("ALLOWED_ORIGIN") or "").strip()
@@ -125,6 +126,16 @@ def set_sqlite_pragma(dbapi_connection, connection_record):
         cursor.execute("PRAGMA cache_size=-64000")
     finally:
         cursor.close()
+
+    # SQLite's built-in LOWER/UPPER only handles ASCII (A-Z).
+    # Register Python's Unicode/NFC-aware lower and upper to support characters like German umlauts (e.g. Aldi Süd).
+    if hasattr(dbapi_connection, "create_function"):
+        dbapi_connection.create_function(
+            "lower", 1, lambda s: unicodedata.normalize("NFC", str(s)).lower() if s is not None else None
+        )
+        dbapi_connection.create_function(
+            "upper", 1, lambda s: unicodedata.normalize("NFC", str(s)).upper() if s is not None else None
+        )
 
 # Apply standard HTTP security headers
 @app.after_request
@@ -808,7 +819,8 @@ def extract_receipt() -> tuple[Any, int]:
             mime_type=compressed_mime_type,
         )
 
-        extracted_store = (extracted.get("supermarket_name") or "").strip() or None
+        extracted_store_raw = (extracted.get("supermarket_name") or "").strip()
+        extracted_store = unicodedata.normalize("NFC", extracted_store_raw) if extracted_store_raw else None
         extracted_total_str = (extracted.get("total") or "").strip()
         extracted_total_amount = parse_price_amount(extracted_total_str)
         extracted_date_str = (extracted.get("date") or "").strip()
@@ -911,12 +923,14 @@ def list_receipts() -> tuple[Any, int]:
     offset = request.args.get("offset", default=0, type=int) or 0
     offset = max(0, offset)
     sort_by = request.args.get("sort", default="date_desc", type=str)
-    store_filter = (request.args.get("store") or "").strip()
+    store_raw = (request.args.get("store") or "").strip()
+    store_filter = unicodedata.normalize("NFC", store_raw) if store_raw else ""
 
     base_query = Receipt.query.filter_by(user_id=user.id)
 
     if store_filter:
         base_query = base_query.filter(func.lower(Receipt.supermarket_name) == store_filter.lower())
+
 
     if sort_by == "date_asc":
         base_query = base_query.order_by(Receipt.receipt_date.asc().nullslast(), Receipt.id.asc())
@@ -1029,7 +1043,8 @@ def update_receipt(receipt_id: int) -> tuple[Any, int]:
 
     normalized_payload = normalize_receipt_payload(merged_data)
     receipt.extracted_json = json.dumps(normalized_payload, ensure_ascii=False)
-    receipt.supermarket_name = (normalized_payload.get("supermarket_name") or "").strip() or None
+    raw_store = (normalized_payload.get("supermarket_name") or "").strip()
+    receipt.supermarket_name = unicodedata.normalize("NFC", raw_store) if raw_store else None
     receipt.total_amount = parse_price_amount(str(normalized_payload.get("total") or ""))
     receipt.currency = (normalized_payload.get("currency") or "EUR").strip()
     receipt.receipt_date = parse_date_string(normalized_payload.get("date"))
@@ -1122,7 +1137,7 @@ def get_available_stores() -> tuple[Any, int]:
     store_list = []
     for (s,) in stores:
         if s and s.strip():
-            clean_store = s.strip()
+            clean_store = unicodedata.normalize("NFC", s.strip())
             key = clean_store.lower()
             if key not in seen:
                 seen.add(key)
@@ -1139,7 +1154,8 @@ def search_items() -> tuple[Any, int]:
     user = load_current_user()
     query_str = (request.args.get("q") or "").strip()
     month_filter = (request.args.get("month") or "").strip()
-    store_filter = (request.args.get("store") or "").strip()
+    store_raw = (request.args.get("store") or "").strip()
+    store_filter = unicodedata.normalize("NFC", store_raw) if store_raw else ""
 
     limit = request.args.get("limit", default=20, type=int) or 20
     limit = max(1, min(limit, 100))

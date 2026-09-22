@@ -142,10 +142,11 @@ function BudgetTrackerContent({ apiBaseUrl }) {
             // Offline fallback: load cached receipts from IndexedDB with sorting applied
             const cached = await offlineDb.getReceipts(sortBy)
             if (cached && cached.length > 0) {
+                const normalizedFilter = storeFilter.trim().normalize('NFC').toLowerCase()
                 const filtered = storeFilter
                     ? cached.filter((r) => {
-                        const s = (r.supermarket_name || r.data?.supermarket_name || '').trim().toLowerCase()
-                        return s === storeFilter.trim().toLowerCase()
+                        const s = (r.supermarket_name || r.data?.supermarket_name || '').trim().normalize('NFC').toLowerCase()
+                        return s === normalizedFilter
                     })
                     : cached
                 setReceipts(filtered)
